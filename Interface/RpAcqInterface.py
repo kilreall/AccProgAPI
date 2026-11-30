@@ -16,6 +16,10 @@ pg.setConfigOption('foreground', 'k')
 
 N = 16384
 
+def delta_encode(x):
+    delta = x.copy()
+    delta[:, 1:] = x[:, 1:] - x[:, :-1]
+    return delta
 
 class UploadDialog(QDialog):
     uploaded = pyqtSignal(str)   # remote_path при успехе
@@ -206,13 +210,15 @@ class TriggerWorkerSignals(QObject):
     data = pyqtSignal(object)
 
 class TriggerWorker(QRunnable):
-    def __init__(self, rp_ip, pc_ip, save_path, dec, trig_src, trig_lvl, trig_dly, mode_ch1, mode_ch2, ch, remote_script="/root/stream.py"):
+    def __init__(self, rp_ip, pc_ip, save_path, dec, trig_src, trig_lvl, trig_dly, mode_ch1, mode_ch2, ch, q_ch1=0, q_ch2=0, remote_script="/root/stream.py"):
         super().__init__()
         self.rp_ip = rp_ip
         self.pc_ip = pc_ip
         self.dec = dec
-        self.mode_ch1 = mode_ch1      # ⬅ отдельно для CH1
-        self.mode_ch2 = mode_ch2      # ⬅ отдельно для CH2
+        self.mode_ch1 = mode_ch1
+        self.mode_ch2 = mode_ch2
+        self.q_ch1 = q_ch1
+        self.q_ch2 = q_ch2
         self.ch = ch
         self.remote_script=remote_script
         self.trig_src = trig_src
@@ -310,6 +316,11 @@ class TriggerWorker(QRunnable):
         SCALE_V = {"HV": 20.0, "LV": 1.0}
         scale1 = SCALE_V[self.mode_ch1]
         scale2 = SCALE_V[self.mode_ch2]
+
+        if self.ch == "CH1":
+            scale_single = scale1
+        else:   # CH2
+            scale_single = scale2
 
         buffer = bytearray()
 
@@ -433,6 +444,11 @@ class TriggerWorker(QRunnable):
             exist_ok=True
         )
 
+        def quantize_codes(x, q):
+            if q in (0, 1):
+                return x
+            return np.rint(x / q).astype(np.int16)
+
 
         if self.ch == "CH1+CH2":
 
@@ -441,11 +457,16 @@ class TriggerWorker(QRunnable):
             ch1 = frames[:,0,:]
             ch2 = frames[:,1,:]
 
+            q_ch1 = int(self.q_ch1)   # ⬅ из GUI
+            q_ch2 = int(self.q_ch2)   # ⬅ из GUI
 
             np.savez_compressed(
                 filename,
-                CH1=ch1,
-                CH2=ch2,
+                CH1=delta_encode(quantize_codes(ch1, q_ch1)),
+                CH2=delta_encode(quantize_codes(ch2, q_ch2)),
+                encoding="delta_int16",
+                quant_step_ch1_codes=q_ch1 or 1,
+                quant_step_ch2_codes=q_ch2 or 1,
                 samples=ch1.size,
                 timestamp=datetime.now().isoformat(),
                 ip=self.rp_ip
@@ -454,11 +475,18 @@ class TriggerWorker(QRunnable):
 
         else:
 
-            data = raw.reshape(-1,N)
+            data = raw.reshape(-1, N)
+            # ⬅ в одиночном режиме берём q того канала, который выбран
+            q = int(self.q_ch1 if self.ch == "CH1" else self.q_ch2)
+
+            quantized = quantize_codes(data, q)   # ⬅ используем helper, а не np.rint(data/q):
+                                                  #    при q=0 деление на 0 было бы
 
             np.savez_compressed(
                 filename,
-                data=data,
+                data=delta_encode(quantized),
+                quant_step_codes=q or 1,
+                encoding="delta_int16",
                 samples=len(raw),
                 timestamp=datetime.now().isoformat(),
                 ip=self.rp_ip
@@ -539,6 +567,7 @@ class MainWindow(QWidget):
 
         self.trig_label = QLabel("Trigger source:")
         self.trig_input = QComboBox()
+        self.trig_input.setFixedSize(90, 25)
         self.trig_input.addItems([
             "CHA_PE",
             "CHA_NE",
@@ -553,14 +582,33 @@ class MainWindow(QWidget):
         self.mode_ch1_input.addItems(["LV", "HV"])
         self.mode_ch1_input.setCurrentText("LV")
 
+        # ⬅ шаг квантования для CH1 при сохранении (в кодах АЦП)
+        self.q_ch1_input = QSpinBox()
+        self.q_ch1_input.setFixedSize(55, 25)          # чуть шире — влезают стрелки
+        self.q_ch1_input.setRange(0, 100)               
+        self.q_ch1_input.setValue(0)                   # 0 = без квантования
+        self.q_ch1_input.setToolTip(
+            "Quantization step for CH1 when saving (.npz)\n"
+            "0 or 1 = no quantization; powers of 2 compress best")
+
         self.mode_ch2_label = QLabel("Mode CH2:")
         self.mode_ch2_input = QComboBox()
         self.mode_ch2_input.setFixedSize(60, 25)
         self.mode_ch2_input.addItems(["LV", "HV"])
         self.mode_ch2_input.setCurrentText("HV")
 
+        # ⬅ шаг квантования для CH2 при сохранении
+        self.q_ch2_input = QSpinBox()
+        self.q_ch2_input.setFixedSize(55, 25)
+        self.q_ch2_input.setRange(0, 100)
+        self.q_ch2_input.setValue(0)                   # как было раньше по умолчанию
+        self.q_ch2_input.setToolTip(
+            "Quantization step for CH2 when saving (.npz)\n"
+            "0 or 1 = no quantization; powers of 2 compress best")
+
         self.ch_label = QLabel("Channels:")
         self.ch_input = QComboBox()
+        self.ch_input.setFixedSize(90, 25) 
         self.ch_input.addItems([
             "CH1",
             "CH2",
@@ -634,10 +682,21 @@ class MainWindow(QWidget):
         left_layout.addWidget(self.dec_input)
         left_layout.addWidget(self.trig_label)
         left_layout.addWidget(self.trig_input)
+        ch1_mode_row = QHBoxLayout()
+        ch1_mode_row.addWidget(self.mode_ch1_input)
+        ch1_mode_row.addWidget(QLabel("Q:"))
+        ch1_mode_row.addWidget(self.q_ch1_input)
+        ch1_mode_row.addStretch()
         left_layout.addWidget(self.mode_ch1_label)
-        left_layout.addWidget(self.mode_ch1_input)
+        left_layout.addLayout(ch1_mode_row)
+
+        ch2_mode_row = QHBoxLayout()
+        ch2_mode_row.addWidget(self.mode_ch2_input)
+        ch2_mode_row.addWidget(QLabel("Q:"))
+        ch2_mode_row.addWidget(self.q_ch2_input)
+        ch2_mode_row.addStretch()
         left_layout.addWidget(self.mode_ch2_label)
-        left_layout.addWidget(self.mode_ch2_input)
+        left_layout.addLayout(ch2_mode_row)
         left_layout.addWidget(self.ch_label)
         left_layout.addWidget(self.ch_input)
         left_layout.addWidget(self.trig_lvl_label)
@@ -655,7 +714,11 @@ class MainWindow(QWidget):
         right_layout.addWidget(self.plot_widget_ch1)
         right_layout.addWidget(self.plot_widget_ch2)
 
-        main_layout.addLayout(left_layout)
+        left_widget = QWidget()
+        left_widget.setLayout(left_layout)
+        left_widget.setFixedWidth(150)      # ⬅ подберите под свою строку Mode+Q
+
+        main_layout.addWidget(left_widget)  # ⬅ было addLayout(left_layout)
         main_layout.addLayout(right_layout)
         outer_layout = QVBoxLayout()
         outer_layout.addLayout(top_layout)
@@ -733,6 +796,8 @@ class MainWindow(QWidget):
             trig_dly      = self.trig_dly.value(),
             mode_ch1      = self.mode_ch1_input.currentText(),
             mode_ch2      = self.mode_ch2_input.currentText(),
+            q_ch1         = self.q_ch1_input.value(),
+            q_ch2         = self.q_ch2_input.value(),
             ch            = self.ch_input.currentText(),
             remote_script = remote_script,
         )
