@@ -522,7 +522,7 @@ class MainWindow(QWidget):
         super().__init__()
         self.ip = 'rp-f0fdf8.local'
         self.IP = "192.168.55.224"
-        self.path = r'Power Stabilization'
+        self.path = r'Redpitaya controller'
         self.remote_dir = r"/root" 
         self.threadpool = QThreadPool()
         self.trigger_worker = None

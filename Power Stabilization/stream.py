@@ -11,6 +11,63 @@ import argparse
 import os
 import signal
 import atexit
+from scipy.signal import find_peaks
+
+
+def impulse_power(signal):
+ 
+    delta_max = 400
+
+    max_index = np.argmax(signal)
+
+    right = max_index
+    delta = abs(signal[right] - signal[right+1])
+    while 1:
+        if delta > delta_max:
+            break
+        right += 1
+        delta = abs(signal[right] - signal[right+1])
+    right += 7
+
+    left = max_index
+    delta = abs(signal[left] - signal[left-1])
+    while 1:
+        if delta > delta_max:
+            break
+        left -= 1
+        delta = abs(signal[left] - signal[left+1])
+    left -=7
+
+    base = (signal[left] + signal[left+1] + signal[left+2] + signal[left+3] + signal[left+4] + signal[right-4] + signal[right-3] + signal[right-2] + signal[right-1] + signal[right])
+    m = 10
+    base = base/m
+    q = 5
+    useful_signal = signal[left+q:right+1-q] - base
+    full_energy = np.sum(useful_signal)
+
+    return full_energy
+
+def find_second_front_window(ch1, threshold=82, min_distance=100):
+    x = np.asarray(ch1, dtype=np.int32)
+    if x.size < 200:
+        return None
+
+    fronts, _ = find_peaks(
+        np.gradient(x),
+        height=threshold,
+        distance=min_distance,
+    )
+    if fronts.size < 2:
+        return None
+
+    front = int(fronts[1])
+    start, stop = front - 200, front + 200
+
+    if start < 0 or stop > x.size:
+        return None
+
+    return x[start:stop]
+
 
 def _release_rp():
     try:
@@ -47,6 +104,10 @@ parser.add_argument("--dec", type=int)
 parser.add_argument("--mode-ch1", default="HV")   # ⬅ раздельно
 parser.add_argument("--mode-ch2", default="HV")
 parser.add_argument("--channels")
+parser.add_argument("--setpoint-area", type=float, default=None)
+parser.add_argument("--kp", type=float, default=0.0)
+parser.add_argument("--ki", type=float, default=0.0)
+
 
 args = parser.parse_args()
 
@@ -104,6 +165,11 @@ def acquisition():
     }[args.channels]
     adc_buffers = [rp.i16Buffer(N) for _ in channels]
 
+    integral = 0.0
+    out_cmd = 0.0
+    out_min, out_max = -1.0, 1.0  # пределы команды из прежнего скрипта
+
+
     while True:
         check_rp(
             rp.rp_AcqSetTriggerSrc(rp.RP_TRIG_SRC_DISABLED),
@@ -137,6 +203,7 @@ def acquisition():
                 ),
                 f"Чтение канала {channel + 1}",
             )
+
             if result[1] != N:
                 raise RuntimeError(f"Прочитано {result[1]} отсчётов вместо {N}")
 
@@ -145,6 +212,37 @@ def acquisition():
                 ctypes.POINTER(ctypes.c_int16),
             )
             samples.append(np.ctypeslib.as_array(ptr, shape=(N,)).copy())
+
+        if rp.RP_CH_1 in channels:
+            ch1 = samples[channels.index(rp.RP_CH_1)]
+
+            # В анализаторе второй импульс искали в этом участке.
+            pulse2 = find_second_front_window(ch1, threshold=82, min_distance=100)
+
+            if pulse2 is not None:
+                try:
+                    pulse2_area = impulse_power(pulse2)
+                except IndexError:
+                    pass
+
+        if (args.setpoint_area is not None
+            and np.isfinite(pulse2_area)
+            and pulse2_area > 0
+        ):
+            error = args.setpoint_area - pulse2_area
+            delta_i = args.ki * error
+            candidate = integral + delta_i
+            requested = args.kp * error + candidate
+
+            out_cmd = float(np.clip(requested, out_min, out_max))
+
+            # При насыщении не накапливаем поправку дальше в ту же сторону.
+            if not (
+                (requested > out_max and delta_i > 0)
+                or (requested < out_min and delta_i < 0)
+            ):
+                integral = candidate
+
 
         try:
             buffer.put_nowait(samples[0] if len(samples) == 1 else tuple(samples))

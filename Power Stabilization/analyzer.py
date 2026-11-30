@@ -127,18 +127,21 @@ impulse_3 = np.zeros(len(data))
 d_impulse_3 = np.zeros(len(data))
 
 for i in range(len(data)):
-    impulse_1[i], d_impulse_1[i] = impulse_power_v2(data[i, 0:5000])
-    impulse_2[i], d_impulse_2[i] = impulse_power_v2(data[i, 5000:10000])
-    impulse_3[i], d_impulse_3[i] = impulse_power_v2(data[i, 10000:15000])
+    impulse_1[i], d_impulse_1[i] = impulse_power(data[i, 0:5000])
+    impulse_2[i], d_impulse_2[i] = impulse_power(data[i, 5000:10000])
+    impulse_3[i], d_impulse_3[i] = impulse_power(data[i, 10000:15000])
 
-# impulse_2 = impulse_2/2
-# d_impulse_2 = d_impulse_2/2
-print(d_impulse_1[100])
+impulse_2 = impulse_2/2
+d_impulse_2 = d_impulse_2/2
 
-#savgol filtration
-impulse_1 = savgol_filter(impulse_1, window_length=51, polyorder=5)
-impulse_2 = savgol_filter(impulse_2, window_length=51, polyorder=5)
-impulse_3 = savgol_filter(impulse_3, window_length=51, polyorder=5)
+
+### --- savgol filtration --- ###
+# impulse_1 = savgol_filter(impulse_1, window_length=51, polyorder=5)
+# impulse_2 = savgol_filter(impulse_2, window_length=51, polyorder=5)
+# impulse_3 = savgol_filter(impulse_3, window_length=51, polyorder=5)
+
+### --- Relative stability --- ###
+
 
 plt.figure()
 plt.title("Relative pulse power stability")
@@ -152,6 +155,38 @@ plt.xlabel("frame")
 plt.ylabel("Power difference")
 plt.legend()
 
+# fig, ax = plt.subplots(figsize=(12, 5))
+# ax.set_title("Relative pulse power stability")
+
+# i12 = impulse_1 - impulse_2
+# i12_err = np.sqrt(d_impulse_1**2 + d_impulse_2**2)
+# i23 = impulse_2 - impulse_3
+# i23_err = np.sqrt(d_impulse_2**2 + d_impulse_3**2)
+
+# frames = np.arange(len(i12))
+# step = 400 #max(2, int(np.ceil(len(frames) / 25)))
+
+# series = [
+#     (np.abs(i12), i12_err, "diff 1-2", "tab:blue", "-", 0),
+#     (np.abs(i23), i23_err, "diff 2-3", "tab:orange", "--", step // 2),
+# ]
+
+# for values, errors, label, color, style, start in series:
+#     ax.plot(frames, values, color=color, linestyle=style,
+#             linewidth=0.9, alpha=0.75, label=label)
+
+#     idx = np.arange(start, len(frames), step)
+#     ax.errorbar(frames[idx], values[idx], yerr=errors[idx],
+#                 fmt="none", ecolor=color, elinewidth=1, capsize=3)
+
+# ax.set_xlabel("frame")
+# ax.set_ylabel("Power difference")
+# ax.grid(alpha=0.2)
+# ax.legend()
+# fig.tight_layout()
+
+### --- Pulse power stability --- ###
+
 plt.figure()
 plt.title("Pulse power stability")
 plt.errorbar(np.arange(0, len(impulse_1), 1), impulse_1, d_impulse_1, label="impulse 1")
@@ -160,5 +195,34 @@ plt.errorbar(np.arange(0, len(impulse_3), 1), impulse_3, d_impulse_3, label="imp
 plt.xlabel("frame")
 plt.ylabel("Impulse power")
 plt.legend()
+
+
+# fig, ax = plt.subplots(figsize=(12, 5))
+# frames = np.arange(len(impulse_1))
+
+
+# series = [
+#     (impulse_1, d_impulse_1, "pulse 1", "tab:blue", "-"),
+#     (impulse_2, d_impulse_2, "pulse 2", "tab:orange", "--"),
+#     (impulse_3, d_impulse_3, "pulse 3", "tab:green", ":"),
+# ]
+
+# for j, (values, errors, label, color, style) in enumerate(series):
+#     ax.plot(frames, values, color=color, linestyle=style,
+#             linewidth=0.9, alpha=0.75, label=label)
+
+#     # Для каждой кривой показываем погрешности на разных кадрах.
+#     idx = np.arange(j * step // 3, len(frames), step)
+#     ax.errorbar(frames[idx], values[idx], yerr=errors[idx],
+#                 fmt="none", ecolor=color, elinewidth=1, capsize=3)
+
+# ax.set_title("Pulse power stability")
+# ax.set_xlabel("frame")
+# ax.set_ylabel("pulse power, [ADC counts]")
+# ax.grid(alpha=0.2)
+# ax.legend()
+# fig.tight_layout()
+
+print(np.mean(i23/impulse_3)*100)
 
 plt.show()
