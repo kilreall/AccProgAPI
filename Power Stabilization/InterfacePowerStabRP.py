@@ -1,0 +1,1166 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from tempfile import NamedTemporaryFile
+from scipy.signal import find_peaks
+import json
+import os
+import queue
+import shlex
+import socket
+import sys
+import threading
+import time
+
+import numpy as np
+import paramiko
+import pyqtgraph as pg
+from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal, pyqtSlot
+from PyQt5.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+def impulse_power(signal):
+ 
+    delta_max = 400
+
+    max_index = np.argmax(signal)
+
+    right = max_index
+    delta = abs(signal[right] - signal[right+1])
+    while 1:
+        if delta > delta_max:
+            break
+        right += 1
+        delta = abs(signal[right] - signal[right+1])
+    right += 7
+
+    left = max_index
+    delta = abs(signal[left] - signal[left-1])
+    while 1:
+        if delta > delta_max:
+            break
+        left -= 1
+        delta = abs(signal[left] - signal[left+1])
+    left -=7
+
+    if not (0 <= left < right < signal.size):
+        return np.nan
+
+    base = (signal[left] + signal[left+1] + signal[left+2] + signal[left+3] + signal[left+4] + signal[right-4] + signal[right-3] + signal[right-2] + signal[right-1] + signal[right])
+    m = 10
+    base = base/m
+    q = 5
+    useful_signal = signal[left+q:right+1-q] - base
+    full_energy = np.sum(useful_signal)
+
+    return full_energy
+
+def find_second_front_window(ch1, threshold=82, min_distance=100):
+    x = np.asarray(ch1, dtype=np.int32)
+    if x.size < 400:
+        return None
+
+    fronts, _ = find_peaks(
+        np.gradient(x),
+        height=threshold,
+        distance=min_distance,
+    )
+    if fronts.size < 2:
+        return None
+
+    front = int(fronts[1])
+    start, stop = front - 200, front + 200
+
+    if start < 0 or stop > x.size:
+        return None
+
+    return x[start:stop]
+
+
+pg.setConfigOption("background", "w")
+pg.setConfigOption("foreground", "k")
+
+N = 16384
+
+
+def delta_encode(data):
+    delta = data.copy()
+    delta[:, 1:] = data[:, 1:] - data[:, :-1]
+    return delta
+
+
+class UploadDialog(QDialog):
+    uploaded = pyqtSignal(str)
+
+    def __init__(
+        self, rp_ip, ssh_user="root", ssh_pass="root",
+        remote_dir="/root", parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Upload script to Red Pitaya")
+        self.setModal(True)
+        self.rp_ip = rp_ip
+        self.ssh_user = ssh_user
+        self.ssh_pass = ssh_pass
+        self.remote_dir = remote_dir
+        self.remote_path = None
+        self.upload_worker = None
+        self._build_ui()
+
+    def _build_ui(self):
+        self.local_input = QLineEdit()
+        self.local_input.setPlaceholderText("C:/path/to/stream.py")
+        self.browse_btn = QPushButton("Browse…")
+        self.browse_btn.clicked.connect(self._browse)
+
+        file_row = QHBoxLayout()
+        file_row.addWidget(self.local_input)
+        file_row.addWidget(self.browse_btn)
+
+        self.remote_label = QLabel(f"Destination: {self.remote_dir}/<filename>")
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+
+        self.upload_btn = QPushButton("Upload")
+        self.upload_btn.clicked.connect(self._upload)
+        self.close_btn = QPushButton("Close")
+        self.close_btn.clicked.connect(self.reject)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch()
+        button_row.addWidget(self.upload_btn)
+        button_row.addWidget(self.close_btn)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Local script:"))
+        layout.addLayout(file_row)
+        layout.addWidget(self.remote_label)
+        layout.addWidget(self.status)
+        layout.addLayout(button_row)
+        self.resize(430, 190)
+
+    def _browse(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose script", "", "Python files (*.py);;All files (*)"
+        )
+        if path:
+            self.local_input.setText(path)
+            self.remote_path = f"{self.remote_dir}/{os.path.basename(path)}"
+            self.remote_label.setText(f"Destination: {self.remote_path}")
+
+    def _upload(self):
+        local = self.local_input.text().strip()
+        if not local or not os.path.isfile(local):
+            self.status.setText("File not found")
+            return
+        if self.upload_worker is not None:
+            return
+
+        self.remote_path = f"{self.remote_dir}/{os.path.basename(local)}"
+        self.upload_btn.setEnabled(False)
+        self.browse_btn.setEnabled(False)
+        self.close_btn.setEnabled(False)
+        self.status.setText("Uploading…")
+
+        self.upload_worker = UploadWorker(
+            rp_ip=self.rp_ip,
+            ssh_user=self.ssh_user,
+            ssh_pass=self.ssh_pass,
+            local_path=local,
+            remote_path=self.remote_path,
+        )
+        self.upload_worker.signals.status.connect(self.status.setText)
+        self.upload_worker.signals.error.connect(self._on_error)
+        self.upload_worker.signals.success.connect(self._on_success)
+        self.upload_worker.signals.finished.connect(self._on_finished)
+        QThreadPool.globalInstance().start(self.upload_worker)
+
+    def _on_error(self, message):
+        self.status.setText(f"Error: {message}")
+
+    def _on_success(self, remote_path):
+        name = os.path.basename(remote_path)
+        self.uploaded.emit(name)
+        self.status.setText(f"Uploaded: {remote_path}")
+        self.status.setStyleSheet("color: #060;")
+
+    def _on_finished(self):
+        self.upload_btn.setEnabled(True)
+        self.browse_btn.setEnabled(True)
+        self.close_btn.setEnabled(True)
+        self.upload_worker = None
+
+
+class UploadWorkerSignals(QObject):
+    finished = pyqtSignal()
+    error = pyqtSignal(str)
+    status = pyqtSignal(str)
+    success = pyqtSignal(str)
+
+
+class UploadWorker(QRunnable):
+    def __init__(
+        self, rp_ip, ssh_user, ssh_pass, local_path,
+        remote_path="/root/stream.py",
+    ):
+        super().__init__()
+        self.rp_ip = rp_ip
+        self.ssh_user = ssh_user
+        self.ssh_pass = ssh_pass
+        self.local_path = local_path
+        self.remote_path = remote_path
+        self.signals = UploadWorkerSignals()
+
+    @pyqtSlot()
+    def run(self):
+        client = None
+        try:
+            if not os.path.isfile(self.local_path):
+                self.signals.error.emit(f"Local file not found: {self.local_path}")
+                return
+            if os.path.getsize(self.local_path) == 0:
+                self.signals.error.emit("The local file is empty")
+                return
+
+            self.signals.status.emit(f"Connecting to {self.rp_ip}…")
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            client.connect(
+                self.rp_ip,
+                username=self.ssh_user,
+                password=self.ssh_pass,
+                timeout=10,
+            )
+
+            self.signals.status.emit(
+                f"Uploading {os.path.basename(self.local_path)} to "
+                f"{self.remote_path}…"
+            )
+            sftp = client.open_sftp()
+            try:
+                sftp.put(self.local_path, self.remote_path)
+            finally:
+                sftp.close()
+
+            self.signals.status.emit("Setting execute permissions…")
+            cmd = f"chmod +x {shlex.quote(self.remote_path)}"
+            _, stdout, stderr = client.exec_command(cmd)
+            exit_status = stdout.channel.recv_exit_status()
+            if exit_status != 0:
+                error = stderr.read().decode(errors="replace").strip()
+                print(f"[Upload] chmod: {error}", file=sys.stderr)
+                self.signals.error.emit(f"chmod exited with code {exit_status}")
+                return
+
+            self.signals.status.emit(f"Done: {self.remote_path}")
+            self.signals.success.emit(self.remote_path)
+        except Exception as exc:
+            print(f"[Upload] {exc}", file=sys.stderr)
+            self.signals.error.emit(f"Upload failed ({type(exc).__name__})")
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            self.signals.finished.emit()
+
+
+class StabSignals(QObject):
+    reply = pyqtSignal(str, object)
+    finished = pyqtSignal()
+
+
+class StabWorker(QRunnable):
+    def __init__(self, host, user, password):
+        super().__init__()
+        self.host = host
+        self.user = user
+        self.password = password
+        self.requests = queue.Queue()
+        self.stopped = threading.Event()
+        self.signals = StabSignals()
+
+    @pyqtSlot()
+    def run(self):
+        ssh = None
+        try:
+            while not self.stopped.is_set():
+                try:
+                    request = self.requests.get(timeout=0.5)
+                except queue.Empty:
+                    request = {"cmd": "status"}
+
+                if self.stopped.is_set():
+                    break
+
+                try:
+                    if ssh is None:
+                        ssh = paramiko.SSHClient()
+                        ssh.load_system_host_keys()
+                        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                        ssh.connect(
+                            self.host,
+                            username=self.user,
+                            password=self.password,
+                            timeout=3,
+                            banner_timeout=3,
+                            auth_timeout=3,
+                        )
+
+                    with ssh.get_transport().open_channel(
+                        "direct-tcpip",
+                        ("127.0.0.1", 5001),
+                        ("127.0.0.1", 0),
+                        timeout=3,
+                    ) as channel:
+                        channel.settimeout(3)
+                        line = json.dumps(request, allow_nan=False) + "\n"
+                        channel.sendall(line.encode("utf-8"))
+                        with channel.makefile("rb") as stream:
+                            reply = json.loads(stream.readline())
+
+                except (OSError, EOFError, ValueError, paramiko.SSHException) as exc:
+                    if ssh is not None:
+                        ssh.close()
+                        ssh = None
+                    reply = {"ok": False, "error": str(exc)}
+
+                if not self.stopped.is_set():
+                    self.signals.reply.emit(request["cmd"], reply)
+        finally:
+            if ssh is not None:
+                ssh.close()
+            self.signals.finished.emit()
+
+
+class TriggerWorkerSignals(QObject):
+    finished = pyqtSignal()
+    data = pyqtSignal(object, object)
+    connected = pyqtSignal(bool)
+    save_error = pyqtSignal(str)
+
+
+class TriggerWorker(QRunnable):
+    def __init__(
+        self, rp_ip, pc_ip, dec, trig_src, trig_lvl, trig_dly,
+        mode_ch1, mode_ch2, ch, remote_script="/root/stream.py",
+    ):
+        super().__init__()
+        self.rp_ip = rp_ip
+        self.pc_ip = pc_ip
+        self.dec = dec
+        self.trig_src = trig_src
+        self.trig_lvl = trig_lvl
+        self.trig_dly = trig_dly
+        self.mode_ch1 = mode_ch1
+        self.mode_ch2 = mode_ch2
+        self.ch = ch
+        self.remote_script = remote_script
+        self.data_port = 5000
+        self.ssh_user = "root"
+        self.ssh_pass = "root"
+        self.signals = TriggerWorkerSignals()
+
+        self._is_running = True
+        self.server_sock = None
+        self.conn = None
+        self.client = None
+        self.stdin = None
+        self.stdout = None
+        self.stderr = None
+
+        self.record_settings = None
+        self.record_lock = threading.Lock()
+        self.temp_file = None
+        self.save_pool = ThreadPoolExecutor(max_workers=1)
+
+    def start_remote_stream(self):
+        self.client = paramiko.SSHClient()
+        self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self.client.connect(
+            self.rp_ip,
+            username=self.ssh_user,
+            password=self.ssh_pass,
+            timeout=5,
+        )
+
+        kill_cmd = f"pkill -f {shlex.quote(self.remote_script)} || true"
+        _, stdout, _ = self.client.exec_command(kill_cmd)
+        stdout.channel.recv_exit_status()
+        time.sleep(0.3)
+
+        cmd = (
+            "PYTHONPATH=/opt/redpitaya/lib/python:$PYTHONPATH "
+            f"/usr/bin/python3 {shlex.quote(self.remote_script)} "
+            f"--pc-ip {shlex.quote(self.pc_ip)} "
+            f"--trig-lvl {self.trig_lvl} "
+            f"--trig-dly {self.trig_dly} "
+            f"--trig-src {shlex.quote(self.trig_src)} "
+            f"--dec {self.dec} "
+            f"--mode-ch1 {shlex.quote(self.mode_ch1)} "
+            f"--mode-ch2 {shlex.quote(self.mode_ch2)} "
+            f"--channels {shlex.quote(self.ch)}"
+        )
+        self.stdin, self.stdout, self.stderr = self.client.exec_command(cmd)
+
+        time.sleep(0.5)
+        check_cmd = f"pgrep -f {shlex.quote(self.remote_script)}"
+        _, stdout, _ = self.client.exec_command(check_cmd)
+        if stdout.channel.recv_exit_status() != 0:
+            try:
+                error = self.stderr.read().decode(errors="replace")
+            except Exception:
+                error = "<no stderr>"
+            raise RuntimeError(f"Remote stream failed to start:\n{error}")
+        print("Remote stream started.")
+
+    def wait_connection(self):
+        print("Waiting for Red Pitaya…")
+        while self._is_running:
+            try:
+                self.conn, addr = self.server_sock.accept()
+                if self._is_running:
+                    self.conn.settimeout(1.0)
+                    print(f"Connected from {addr}")
+                    self.signals.connected.emit(True)
+                return
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+
+    def receive_loop(self):
+        dual_channel = self.ch == "CH1+CH2"
+        frame_bytes = 2 * N * (2 if dual_channel else 1)
+
+        scale_v = {"HV": 20.0, "LV": 1.0}
+        scale1 = scale_v[self.mode_ch1]
+        scale2 = scale_v[self.mode_ch2]
+        scale_single = scale1 if self.ch == "CH1" else scale2
+        buffer = bytearray()
+
+        while self._is_running:
+            try:
+                data = self.conn.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                if self._is_running:
+                    print(f"[TriggerWorker] recv error: {exc}")
+                break
+
+            if not data:
+                break
+
+            buffer.extend(data)
+            while self._is_running and len(buffer) >= frame_bytes:
+                frame = buffer[:frame_bytes]
+                del buffer[:frame_bytes]
+                packet = np.frombuffer(frame, dtype="<i2")
+
+                self.record_packet(frame)
+
+                if dual_channel:
+                    area = find_second_front_window(packet[:N])
+                    area = impulse_power(area)
+                    ch1 = packet[:N].astype(np.float32) / 8191 * scale1
+                    ch2 = packet[N:].astype(np.float32) / 8191 * scale2
+                    self.signals.data.emit((ch1, ch2), area)
+                else:
+                    area = impulse_power(find_second_front_window(packet)) if self.ch == "CH1" else None
+                    signal = packet.astype(np.float32) / 8191 * scale_single
+                    self.signals.data.emit(signal, area)
+
+    def cleanup(self):
+        if self.conn is not None:
+            self.conn.close()
+        if self.server_sock is not None:
+            self.server_sock.close()
+        if self.client is not None:
+            self.client.close()
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            try:
+                self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self.server_sock.bind(("0.0.0.0", self.data_port))
+                self.server_sock.listen(1)
+                self.server_sock.settimeout(1.0)
+            except OSError as exc:
+                if self._is_running:
+                    print(f"[TriggerWorker] listen failed: {exc}")
+                return
+
+            while self._is_running:
+                self.wait_connection()
+                if self.conn is None or not self._is_running:
+                    break
+
+                try:
+                    self.receive_loop()
+                finally:
+                    self.conn.close()
+                    self.conn = None
+                    self.signals.connected.emit(False)
+        finally:
+            try:
+                self._is_running = False
+                self.set_recording(None)
+                self.save_pool.shutdown(wait=True)
+            finally:
+                try:
+                    self.cleanup()
+                finally:
+                    self.signals.finished.emit()
+
+    def set_recording(self, settings):
+        with self.record_lock:
+            if settings is None:
+                self._finish_recording()
+            elif self._is_running and self.record_settings is None:
+                self.record_settings = settings
+
+    def _finish_recording(self):
+        # Вызывается под record_lock.
+        raw_file = self.temp_file
+        settings = self.record_settings
+        self.temp_file = None
+        self.record_settings = None
+        if raw_file is not None:
+            self.save_pool.submit(self.save_data, raw_file, settings)
+
+    def record_packet(self, frame):
+        with self.record_lock:
+            if self.record_settings is None:
+                return
+
+            try:
+                if self.temp_file is None:
+                    self.temp_file = NamedTemporaryFile(
+                        mode="wb",
+                        prefix="trigger_",
+                        suffix=".tmp",
+                        delete=False,
+                        buffering=0,
+                    )
+                if self.temp_file.write(frame) != len(frame):
+                    raise OSError("Incomplete write to the temporary file")
+            except OSError as exc:
+                self._finish_recording()
+                print(f"[Save] Could not record the frame: {exc}", file=sys.stderr)
+                self.signals.save_error.emit(
+                    "Could not write the frame to the temporary file."
+                )
+
+    def save_data(self, raw_file, settings):
+        folder, q_ch1, q_ch2 = settings
+        raw_path = raw_file.name
+        archive_path = None
+
+        def encode(data, q):
+            if q > 1:
+                data = np.rint(data / q).astype(np.int16)
+            return delta_encode(data)
+
+        try:
+            raw_file.close()
+
+            channel_count = 2 if self.ch == "CH1+CH2" else 1
+            frame_size = N * channel_count
+            frame_count = os.path.getsize(raw_path) // (2 * frame_size)
+            if frame_count == 0:
+                os.remove(raw_path)
+                return
+
+            frames = np.fromfile(
+                raw_path, dtype="<i2", count=frame_count * frame_size
+            ).reshape(frame_count, channel_count, N)
+
+            if self.ch == "CH1+CH2":
+                fields = {
+                    "CH1": encode(frames[:, 0], q_ch1),
+                    "CH2": encode(frames[:, 1], q_ch2),
+                    "quant_step_ch1_codes": q_ch1 or 1,
+                    "quant_step_ch2_codes": q_ch2 or 1,
+                }
+            else:
+                q = q_ch1 if self.ch == "CH1" else q_ch2
+                fields = {
+                    "data": encode(frames[:, 0], q),
+                    "quant_step_codes": q or 1,
+                }
+
+            os.makedirs(folder, exist_ok=True)
+            now = datetime.now()
+            filename = os.path.join(folder, f"trigger_{now:%Y%m%d_%H%M%S_%f}.npz")
+
+            with NamedTemporaryFile(
+                dir=folder, suffix=".part", delete=False
+            ) as archive:
+                archive_path = archive.name
+                np.savez_compressed(
+                    archive,
+                    **fields,
+                    encoding="delta_int16",
+                    samples=frame_count * N,
+                    timestamp=now.isoformat(),
+                    ip=self.rp_ip,
+                )
+
+            os.replace(archive_path, filename)
+            print(f"Saved {frame_count} frames -> {filename}")
+            os.remove(raw_path)
+        except Exception as exc:
+            print(f"[Save] {exc}", file=sys.stderr)
+            self.signals.save_error.emit(
+                f"Could not save the recording.\nTemporary file: {raw_path}"
+            )
+        finally:
+            if archive_path is not None:
+                try:
+                    os.remove(archive_path)
+                except OSError:
+                    pass
+
+    def stop(self):
+        self._is_running = False
+
+        if self.server_sock is not None:
+            try:
+                self.server_sock.close()
+            except OSError:
+                pass
+
+        conn = self.conn
+        if conn is not None:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class MainWindow(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.ip = "rp-f0fdf8.local"
+        self.IP = "192.168.55.224"
+        self.remote_dir = "/root"
+
+        self.path = os.path.abspath("Power Stabilization RP")
+        self.q_ch1 = 0
+        self.q_ch2 = 0
+
+        self.threadpool = QThreadPool()
+        self.threadpool.setMaxThreadCount(max(2, self.threadpool.maxThreadCount()))
+        self.trigger_worker = None
+        self.last_frame_time = None
+        self.frame_counter = 0
+        self.wave_connected = False
+        self.disconnect_pending = False
+
+        self.stab_worker = None
+        self.stab_ready = False
+        self.stab_enabled = False
+        self.stab_pending = False
+        self.initUI()
+
+    def initUI(self):
+        self.save_settings_button = QPushButton("Save Settings")
+        self.save_settings_button.clicked.connect(self.open_save_settings)
+        self.save_checkbox = QCheckBox("Save")
+        self.save_checkbox.setChecked(False)
+        self.save_checkbox.toggled.connect(self.toggle_saving)
+
+        self.ip_input = QLineEdit(self.ip)
+        self.ip_input.setFixedSize(110, 25)
+        self.ip_input.setPlaceholderText("rp-f0fdf8.local")
+        self.ip_input.textChanged.connect(self.on_ip_changed)
+
+        self.IP_input = QLineEdit(self.IP)
+        self.IP_input.setFixedSize(110, 25)
+        self.IP_input.setPlaceholderText("192.168.5.224")
+        self.IP_input.textChanged.connect(self.on_IP_changed)
+
+        self.dec_input = QComboBox()
+        self.dec_input.setFixedSize(60, 25)
+        self.dec_input.addItems([
+            "1", "2", "4", "8", "16", "32", "64", "128",
+            "256", "512", "1024",
+        ])
+        self.dec_input.setCurrentText("256")
+
+        self.trig_input = QComboBox()
+        self.trig_input.setFixedSize(90, 25)
+        self.trig_input.addItems(["CHA_PE", "CHA_NE", "CHB_PE", "CHB_NE"])
+        self.trig_input.setCurrentText("CHB_PE")
+
+        self.mode_ch1_input = QComboBox()
+        self.mode_ch1_input.setFixedSize(60, 25)
+        self.mode_ch1_input.addItems(["LV", "HV"])
+        self.mode_ch1_input.setCurrentText("LV")
+
+        self.mode_ch2_input = QComboBox()
+        self.mode_ch2_input.setFixedSize(60, 25)
+        self.mode_ch2_input.addItems(["LV", "HV"])
+        self.mode_ch2_input.setCurrentText("HV")
+
+        self.ch_input = QComboBox()
+        self.ch_input.setFixedSize(90, 25)
+        self.ch_input.addItems(["CH1", "CH2", "CH1+CH2"])
+        self.ch_input.setCurrentText("CH1+CH2")
+
+        self.trig_lvl = QDoubleSpinBox()
+        self.trig_lvl.setFixedSize(60, 25)
+        self.trig_lvl.setRange(-20, 20)
+        self.trig_lvl.setValue(2.0)
+
+        self.trig_dly = QSpinBox()
+        self.trig_dly.setFixedSize(60, 25)
+        self.trig_dly.setRange(-8192, 100000)
+        self.trig_dly.setValue(-6800)
+
+        self.connection_button = QPushButton("Connect")
+        self.connection_button.clicked.connect(self.toggle_connection)
+
+        self.area_input = QDoubleSpinBox()
+        self.area_input.setDecimals(2)
+        self.area_input.setRange(0, 1e9)
+        self.area_input.setFixedSize(116, 25)
+
+        self.ki_input = QLineEdit("0")
+        self.ki_input.setFixedSize(64, 25)
+
+        self.kp_input = QLineEdit("0")
+        self.kp_input.setFixedSize(64, 25)
+
+        self.lock_button = QPushButton("Lock")
+        self.lock_button.clicked.connect(self.toggle_lock)
+        self.stab_status = QLabel("PI control: disconnected")
+        self.pulse_area_label = QLabel("Pulse area: —")
+        self.stab_status.setWordWrap(True)
+
+        self.plot_widget_ch1 = pg.PlotWidget()
+        self.plot_widget_ch1.setTitle("CH1")
+        self.plot_widget_ch1.showGrid(x=True, y=True)
+        self.plot1 = self.plot_widget_ch1.plot(
+            pen=pg.mkPen(color="b", width=1), name="CH1"
+        )
+
+        self.plot_widget_ch2 = pg.PlotWidget()
+        self.plot_widget_ch2.setTitle("CH2")
+        self.plot_widget_ch2.showGrid(x=True, y=True)
+        self.plot2 = self.plot_widget_ch2.plot(
+            pen=pg.mkPen(color="r", width=1), name="CH2"
+        )
+        self.plot_widget_ch1.setXLink(self.plot_widget_ch2)
+
+        self.script_name_input = QLineEdit("PowerStab.py")
+        self.script_name_input.setFixedSize(160, 25)
+        self.script_name_input.setPlaceholderText("stream.py")
+        self.script_name_input.setToolTip("Script filename on Red Pitaya (/root)")
+        self.script_button = QPushButton("⚙")
+        self.script_button.setFixedSize(32, 25)
+        self.script_button.setToolTip("Upload script to Red Pitaya")
+        self.script_button.clicked.connect(self.open_upload_dialog)
+
+        top_layout = QHBoxLayout()
+        top_layout.addStretch()
+        top_layout.addWidget(QLabel("Script:"))
+        top_layout.addWidget(self.script_name_input)
+        top_layout.addWidget(self.script_button)
+
+        left_widget = QWidget()
+        left_widget.setMinimumWidth(170)
+        left_layout = QVBoxLayout(left_widget)
+        fields = (
+            ("RP IP:", self.ip_input),
+            ("PC IP:", self.IP_input),
+            ("Decimation:", self.dec_input),
+            ("Trigger source:", self.trig_input),
+            ("Mode CH1:", self.mode_ch1_input),
+            ("Mode CH2:", self.mode_ch2_input),
+            ("Channels:", self.ch_input),
+            ("Trigger level:", self.trig_lvl),
+            ("Trigger delay:", self.trig_dly),
+        )
+        for label, field in fields:
+            left_layout.addWidget(QLabel(label))
+            left_layout.addWidget(field)
+
+        left_layout.addWidget(self.connection_button)
+
+        pi_layout = QGridLayout()
+        pi_layout.setHorizontalSpacing(8)
+        pi_layout.setVerticalSpacing(4)
+
+        pi_fields = (
+            ("Kp", self.kp_input),
+            ("Ki", self.ki_input),
+            ("Power", self.area_input),
+        )
+        align = Qt.AlignLeft | Qt.AlignVCenter
+        for row, (label, field) in enumerate(pi_fields):
+            pi_layout.addWidget(QLabel(label), row, 0, align)
+            pi_layout.addWidget(field, row, 1, align)
+
+        pi_layout.setColumnStretch(2, 1)
+        left_layout.addLayout(pi_layout)
+
+        left_layout.addWidget(self.lock_button)
+        left_layout.addWidget(self.stab_status)
+        left_layout.addWidget(self.pulse_area_label)
+
+        save_row = QHBoxLayout()
+        save_row.addWidget(self.save_settings_button)
+        save_row.addWidget(self.save_checkbox)
+        left_layout.addLayout(save_row)
+
+        right_layout = QVBoxLayout()
+        right_layout.addWidget(self.plot_widget_ch1)
+        right_layout.addWidget(self.plot_widget_ch2)
+
+        main_layout = QHBoxLayout()
+        main_layout.addWidget(left_widget)
+        main_layout.addLayout(right_layout, 1)
+
+        outer_layout = QVBoxLayout(self)
+        outer_layout.addLayout(top_layout)
+        outer_layout.addLayout(main_layout)
+        self.setGeometry(150, 100, 1000, 780)
+        self.setWindowTitle("Red Pitaya Power Stabilizer")
+        self.update_connection_button()
+
+    def update_connection_button(self):
+        if not self.wave_connected:
+            self.pulse_area_label.setText("Pulse area: —")
+        active = self.trigger_worker is not None or self.stab_worker is not None
+        if self.disconnect_pending:
+            text = "Disconnecting…"
+        elif not active:
+            text = "Connect"
+        else:
+            text = "Disconnect" if self.wave_connected else "Cancel"
+
+        self.connection_button.setText(text)
+        self.connection_button.setEnabled(not self.disconnect_pending)
+        self.save_checkbox.setEnabled(not self.disconnect_pending)
+        for field in (
+            self.ip_input, self.ch_input, self.mode_ch1_input, self.mode_ch2_input
+        ):
+            field.setEnabled(not active)
+        self.update_lock_button()
+
+    def update_lock_button(self):
+        self.lock_button.setText("Unlock" if self.stab_enabled else "Lock")
+        ready = self.stab_ready and not self.stab_pending and not self.disconnect_pending
+        has_ch1 = self.ch_input.currentText() in ("CH1", "CH1+CH2")
+        self.lock_button.setEnabled(
+            ready and (self.stab_enabled or (self.wave_connected and has_ch1))
+        )
+
+    def toggle_connection(self):
+        if self.trigger_worker is not None or self.stab_worker is not None:
+            self.stop_workers()
+        else:
+            self.start_trigger_worker()
+
+    def toggle_lock(self):
+        if self.stab_enabled:
+            self.send_stab({"cmd": "stop_stab"})
+        else:
+            self.start_stab()
+
+    @pyqtSlot(bool)
+    def on_wave_connected(self, connected):
+        if not self.disconnect_pending:
+            self.wave_connected = connected
+            self.update_connection_button()
+
+    def start_stab(self):
+        try:
+            target = self.area_input.value()
+            kp = float(self.kp_input.text().replace(",", "."))
+            ki = float(self.ki_input.text().replace(",", "."))
+            if target <= 0 or not np.isfinite([target, kp, ki]).all():
+                raise ValueError
+        except ValueError:
+            QMessageBox.warning(
+                self,
+                "PI Settings",
+                "Enter a positive setpoint and valid values for Ki and Kp.",
+            )
+            return
+
+        self.send_stab({
+            "cmd": "start_stab",
+            "setpoint_area": target,
+            "kp": kp,
+            "ki": ki,
+        })
+
+    def send_stab(self, request):
+        worker = self.stab_worker
+        if (
+            worker is None
+            or worker.stopped.is_set()
+            or not self.stab_ready
+            or self.stab_pending
+        ):
+            return
+        self.stab_pending = True
+        self.update_lock_button()
+        worker.requests.put_nowait(request)
+
+    @pyqtSlot(str, object)
+    def on_stab_reply(self, cmd, reply):
+        if self.stab_worker is None or self.stab_worker.stopped.is_set():
+            return
+
+        if cmd != "status":
+            self.stab_pending = False
+
+        self.stab_ready = bool(reply.get("ok"))
+        if self.stab_ready:
+            self.stab_enabled = reply["stab_enabled"]
+            out = reply.get("out2_v")
+            out_text = "—" if out is None else f"{out:+.5f} V"
+            state = "enabled" if self.stab_enabled else "disabled"
+            self.stab_status.setText(f"PI: {state}\nOUT2: {out_text}")
+        else:
+            error = str(reply.get("error") or "")
+            if error and error.isascii():
+                self.stab_status.setText(f"RP error: {error}")
+            else:
+                self.stab_status.setText("PI control: request failed")
+                if error:
+                    print(f"[PI control] {error}", file=sys.stderr)
+
+        self.update_lock_button()
+
+    @pyqtSlot()
+    def on_stab_finished(self):
+        self.stab_worker = None
+        self.stab_ready = False
+        self.stab_pending = False
+        self.stab_enabled = False
+        self.stab_status.setText("PI control: disconnected")
+        self.refresh_disconnected()
+
+    def open_upload_dialog(self):
+        dialog = UploadDialog(
+            rp_ip=self.ip_input.text().strip(),
+            ssh_user="root",
+            ssh_pass="root",
+            remote_dir=self.remote_dir,
+            parent=self,
+        )
+        dialog.uploaded.connect(self.on_script_uploaded)
+        dialog.exec_()
+
+    def on_script_uploaded(self, name):
+        self.script_name_input.setText(name)
+
+    def open_save_settings(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Save Settings")
+        layout = QFormLayout(dialog)
+
+        path_input = QLineEdit(self.path)
+        browse_button = QPushButton("Browse…")
+
+        def choose_folder():
+            folder = QFileDialog.getExistingDirectory(
+                dialog, "Choose save folder", path_input.text()
+            )
+            if folder:
+                path_input.setText(folder)
+
+        browse_button.clicked.connect(choose_folder)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(path_input)
+        folder_row.addWidget(browse_button)
+        layout.addRow("Folder", folder_row)
+
+        q_ch1 = QSpinBox()
+        q_ch2 = QSpinBox()
+        for field, value in ((q_ch1, self.q_ch1), (q_ch2, self.q_ch2)):
+            field.setRange(0, 100)
+            field.setFixedSize(58, 25)
+            field.setValue(value)
+            field.setToolTip(
+                "Quantization step in ADC counts. "
+                "Use 0 or 1 to disable quantization."
+            )
+
+        layout.addRow("Q CH1", q_ch1)
+        layout.addRow("Q CH2", q_ch2)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+
+        def apply_settings():
+            folder = path_input.text().strip()
+            if not folder:
+                QMessageBox.warning(
+                    dialog, "Save Settings", "Choose a folder for recordings."
+                )
+                return
+            self.path = os.path.abspath(os.path.expanduser(folder))
+            self.q_ch1 = q_ch1.value()
+            self.q_ch2 = q_ch2.value()
+            dialog.accept()
+
+        buttons.accepted.connect(apply_settings)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+        dialog.resize(460, dialog.sizeHint().height())
+        dialog.exec_()
+
+    def toggle_saving(self, enabled):
+        self.save_settings_button.setEnabled(not enabled)
+        if self.trigger_worker is not None:
+            settings = (self.path, self.q_ch1, self.q_ch2) if enabled else None
+            self.trigger_worker.set_recording(settings)
+
+    @pyqtSlot(str)
+    def on_save_error(self, message):
+        worker = self.trigger_worker
+        if worker is not None and worker.record_settings is None:
+            self.save_checkbox.setChecked(False)
+        QMessageBox.warning(self, "Save", message)
+
+    def on_ip_changed(self, text):
+        self.ip = text
+
+    def on_IP_changed(self, text):
+        self.IP = text
+
+    def start_trigger_worker(self):
+        if self.trigger_worker is not None or self.stab_worker is not None:
+            return
+        if not self.ip_input.text().strip():
+            QMessageBox.warning(self, "RP IP", "Enter the Red Pitaya address.")
+            return
+
+        self.frame_counter = 0
+        self.last_frame_time = None
+        self.wave_connected = False
+        self.disconnect_pending = False
+        self._launch_trigger_worker()
+
+    def _launch_trigger_worker(self):
+        worker = TriggerWorker(
+            rp_ip=self.ip_input.text().strip(),
+            pc_ip=self.IP_input.text().strip(),
+            dec=int(self.dec_input.currentText()),
+            trig_src=self.trig_input.currentText(),
+            trig_lvl=self.trig_lvl.value(),
+            trig_dly=self.trig_dly.value(),
+            mode_ch1=self.mode_ch1_input.currentText(),
+            mode_ch2=self.mode_ch2_input.currentText(),
+            ch=self.ch_input.currentText(),
+        )
+        worker.signals.finished.connect(self._on_worker_finished)
+        worker.signals.connected.connect(self.on_wave_connected)
+        worker.signals.data.connect(self.update_plot_trigger)
+        worker.signals.save_error.connect(self.on_save_error)
+
+        self.trigger_worker = worker
+        self.toggle_saving(self.save_checkbox.isChecked())
+
+        self.stab_worker = StabWorker(worker.rp_ip, worker.ssh_user, worker.ssh_pass)
+        self.stab_worker.signals.reply.connect(self.on_stab_reply)
+        self.stab_worker.signals.finished.connect(self.on_stab_finished)
+
+        self.update_connection_button()
+        self.threadpool.start(worker)
+        self.threadpool.start(self.stab_worker)
+
+    def stop_workers(self):
+        if self.trigger_worker is None and self.stab_worker is None:
+            return
+
+        self.disconnect_pending = True
+        self.wave_connected = False
+        self.stab_ready = False
+        self.update_connection_button()
+        self.save_checkbox.setChecked(False)
+
+        if self.trigger_worker is not None:
+            self.trigger_worker.stop()
+        if self.stab_worker is not None:
+            self.stab_worker.stopped.set()
+
+    def closeEvent(self, event):
+        self.stop_workers()
+        super().closeEvent(event)
+
+    @pyqtSlot()
+    def _on_worker_finished(self):
+        self.trigger_worker = None
+        self.save_checkbox.setChecked(False)
+        self.wave_connected = False
+        if self.stab_worker is not None:
+            self.disconnect_pending = True
+            self.stab_worker.stopped.set()
+        self.refresh_disconnected()
+
+    def refresh_disconnected(self):
+        if self.trigger_worker is None and self.stab_worker is None:
+            self.disconnect_pending = False
+            self.wave_connected = False
+        self.update_connection_button()
+
+    @pyqtSlot(object, object)
+    def update_plot_trigger(self, data, area):
+        if not self.wave_connected or self.disconnect_pending:
+            return
+
+        area_text = "—" if area is None else f"{area:.1f} ADC counts × samples"
+        self.pulse_area_label.setText(f"Pulse area: {area_text}")
+
+        now = time.perf_counter()
+        if self.last_frame_time is not None:
+            dt = (now - self.last_frame_time) * 1000
+            print(f"Frame {self.frame_counter}: {dt:.3f} ms")
+
+        self.last_frame_time = now
+        self.frame_counter += 1
+
+        channel = self.ch_input.currentText()
+        if channel == "CH1+CH2":
+            ch1, ch2 = data
+            self.plot1.setData(ch1)
+            self.plot2.setData(ch2)
+        elif channel == "CH1":
+            self.plot1.setData(data)
+        else:
+            self.plot2.setData(data)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    exit_code = app.exec_()
+    window.stop_workers()
+    window.threadpool.waitForDone()
+    sys.exit(exit_code)

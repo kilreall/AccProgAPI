@@ -12,7 +12,8 @@ import os
 import signal
 import atexit
 from scipy.signal import find_peaks
-
+import json
+import socketserver
 
 def impulse_power(signal):
  
@@ -38,6 +39,9 @@ def impulse_power(signal):
         delta = abs(signal[left] - signal[left+1])
     left -=7
 
+    if not (0 <= left < right < signal.size):
+        return np.nan
+
     base = (signal[left] + signal[left+1] + signal[left+2] + signal[left+3] + signal[left+4] + signal[right-4] + signal[right-3] + signal[right-2] + signal[right-1] + signal[right])
     m = 10
     base = base/m
@@ -49,7 +53,7 @@ def impulse_power(signal):
 
 def find_second_front_window(ch1, threshold=82, min_distance=100):
     x = np.asarray(ch1, dtype=np.int32)
-    if x.size < 200:
+    if x.size < 400:
         return None
 
     fronts, _ = find_peaks(
@@ -92,7 +96,7 @@ signal.signal(signal.SIGTERM, _on_signal)
 
 N = 16384
 
-buffer = queue.Queue(maxsize=50)
+buffer = queue.Queue(maxsize=1)
 
 parser = argparse.ArgumentParser()
 
@@ -104,13 +108,15 @@ parser.add_argument("--dec", type=int)
 parser.add_argument("--mode-ch1", default="HV")   # ⬅ раздельно
 parser.add_argument("--mode-ch2", default="HV")
 parser.add_argument("--channels")
-parser.add_argument("--setpoint-area", type=float, default=None)
-parser.add_argument("--kp", type=float, default=0.0)
-parser.add_argument("--ki", type=float, default=0.0)
 
 
 args = parser.parse_args()
 
+stab_lock = threading.Lock()
+stab_settings = None  # None означает, что ПИ выключен
+stab_run = 0          # номер запуска, чтобы сбрасывать интегратор
+last_pulse2_area = None
+last_out2_v = None
 
 TRIGGER_MAP = {
     "CHA_PE": rp.RP_TRIG_SRC_CHA_PE,
@@ -157,6 +163,70 @@ def check_rp(result, operation):
     return result
 
 
+### Commands controller
+
+def control_command(request):
+    global stab_settings, stab_run
+
+    if not isinstance(request, dict):
+        raise ValueError("Ожидается JSON-объект")
+
+    cmd = request.get("cmd")
+
+    if cmd == "start_stab":
+        if args.channels not in ("CH1", "CH1+CH2"):
+            raise ValueError("Для стабилизации нужен CH1")
+
+        target = float(request["setpoint_area"])
+        kp = float(request["kp"])
+        ki = float(request["ki"])
+
+        if target <= 0 or not np.isfinite([target, kp, ki]).all():
+            raise ValueError("Уставка должна быть положительной, все числа — конечными")
+
+    elif cmd not in ("stop_stab", "status"):
+        raise ValueError("Неизвестная команда")
+
+    with stab_lock:
+        if cmd == "start_stab":
+            stab_settings = target, kp, ki
+            stab_run += 1
+        elif cmd == "stop_stab":
+            stab_settings = None
+
+        return {
+            "ok": True,
+            "stab_enabled": stab_settings is not None,
+            "pulse2_area": last_pulse2_area,
+            "out2_v": last_out2_v,
+        }
+
+
+class ControlServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+class ControlHandler(socketserver.StreamRequestHandler):
+    timeout = 1.0
+
+    def handle(self):
+        try:
+            line = self.rfile.readline(4097)
+            if len(line) > 4096 or not line.endswith(b"\n"):
+                raise ValueError("Ожидается одна строка JSON")
+
+            response = control_command(json.loads(line))
+        except (ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
+            response = {"ok": False, "error": str(exc)}
+
+        try:
+            self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+
+
+### Acquisition
+
 def acquisition():
     channels = {
         "CH1": (rp.RP_CH_1,),
@@ -168,6 +238,9 @@ def acquisition():
     integral = 0.0
     out_cmd = 0.0
     out_min, out_max = -1.0, 1.0  # пределы команды из прежнего скрипта
+    active_run = -1
+    dac_started = False
+
 
 
     while True:
@@ -213,6 +286,8 @@ def acquisition():
             )
             samples.append(np.ctypeslib.as_array(ptr, shape=(N,)).copy())
 
+        pulse2_area = np.nan
+
         if rp.RP_CH_1 in channels:
             ch1 = samples[channels.index(rp.RP_CH_1)]
 
@@ -225,48 +300,83 @@ def acquisition():
                 except IndexError:
                     pass
 
-        if (args.setpoint_area is not None
-            and np.isfinite(pulse2_area)
-            and pulse2_area > 0
-        ):
-            error = args.setpoint_area - pulse2_area
-            delta_i = args.ki * error
-            candidate = integral + delta_i
-            requested = args.kp * error + candidate
+        with stab_lock:
 
-            out_cmd = float(np.clip(requested, out_min, out_max))
+            last_pulse2_area = (
+                float(pulse2_area)
+                if np.isfinite(pulse2_area) and pulse2_area > 0
+                else None
+            )
 
-            # При насыщении не накапливаем поправку дальше в ту же сторону.
-            if not (
-                (requested > out_max and delta_i > 0)
-                or (requested < out_min and delta_i < 0)
+            if (
+                stab_settings is not None
+                and np.isfinite(pulse2_area)
+                and pulse2_area > 0
             ):
-                integral = candidate
+                target, kp, ki = stab_settings
 
+                if active_run != stab_run:
+                    integral = 0.0
+                    active_run = stab_run
 
-        try:
-            buffer.put_nowait(samples[0] if len(samples) == 1 else tuple(samples))
-        except queue.Full:
-            print("Buffer full, dropping packet")
+                error = target - pulse2_area
+                delta_i = ki * error
+                candidate = integral + delta_i
+                requested = kp * error + candidate
 
-def sender(sock):
+                if np.isfinite(requested):
+                    out_cmd = float(np.clip(requested, out_min, out_max))
 
+                    if not dac_started:
+                        check_rp(
+                            rp.rp_GenWaveform(out_ch, rp.RP_WAVEFORM_DC),
+                            "Режим DC на OUT2",
+                        )
+                        check_rp(rp.rp_GenAmp(out_ch, 0.0), "Амплитуда на OUT2")
+
+                    check_rp(rp.rp_GenOffset(out_ch, out_cmd), "Обновление OUT2")
+
+                    if not dac_started:
+                        check_rp(rp.rp_GenOutEnable(out_ch), "Включение OUT2")
+                        check_rp(rp.rp_GenTriggerOnly(out_ch), "Запуск OUT2")
+                        dac_started = True
+                    
+                    last_out2_v = out_cmd
+
+                    if not (
+                        (requested > out_max and delta_i > 0)
+                        or (requested < out_min and delta_i < 0)
+                    ):
+                        integral = candidate
+
+        if args.pc_ip:
+            frame = samples[0] if len(samples) == 1 else tuple(samples)
+
+            try:
+                buffer.put_nowait(frame)
+            except queue.Full:
+                try:
+                    buffer.get_nowait()  # убираем старый ожидающий кадр
+                except queue.Empty:
+                    pass
+                buffer.put_nowait(frame)
+
+def sender():
     while True:
-
-        data = buffer.get()
-
-        if args.channels in ("CH1", "CH2"):
-            packet = data
-
-        else:
-            ch1, ch2 = data
-            packet = np.concatenate((ch1,ch2))
-
         try:
-            sock.sendall(packet.tobytes())
-        except socket.error as e:
-            print(f"Network error: {e} — exiting")
-            os._exit(0)     # убить весь процесс, включая acquisition-поток
+            with socket.create_connection((args.pc_ip, 5000), timeout=1.0) as sock:
+                while True:
+                    frame = buffer.get()
+
+                    if args.channels == "CH1+CH2":
+                        ch1, ch2 = frame
+                        packet = np.concatenate((ch1, ch2))
+                    else:  # CH1 или CH2
+                        packet = frame
+
+                    sock.sendall(packet.astype("<i2", copy=False).tobytes())
+        except OSError:
+            time.sleep(1.0)
 
 
 
@@ -289,25 +399,19 @@ rp.rp_AcqSetAveraging(True)
 rp.rp_AcqSetTriggerLevel(TRIGGER_LEVEL_CHANNEL[args.trig_src], args.trig_lvl)
 rp.rp_AcqSetTriggerDelay(args.trig_dly)
 
-sock = socket.socket(
-    socket.AF_INET,
-    socket.SOCK_STREAM
-)
-
-sock.connect(
-    (args.pc_ip,5000)
-)
 
 
-t1 = threading.Thread(
-    target=acquisition   
-)
-
-t2 = threading.Thread(
-    target=sender,
-    args=(sock,)
-)
+out_ch = rp.RP_CH_2
+check_rp(rp.rp_GenOutDisable(out_ch), "Выключение OUT2 при запуске")
 
 
-t1.start()
-t2.start()
+with ControlServer(("127.0.0.1", 5001), ControlHandler) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    if args.pc_ip:
+        threading.Thread(target=sender, daemon=True).start()
+
+    try:
+        acquisition()
+    finally:
+        server.shutdown()
