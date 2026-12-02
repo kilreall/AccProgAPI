@@ -94,6 +94,19 @@ def find_second_front_window(ch1, threshold=82, min_distance=100):
     return x[start:stop]
 
 
+def measure_pulse2_area(ch1):
+    pulse = find_second_front_window(ch1)
+    if pulse is None:
+        return None
+
+    try:
+        area = impulse_power(pulse)
+    except IndexError:
+        return None
+
+    return float(area) if np.isfinite(area) and area > 0 else None
+
+
 pg.setConfigOption("background", "w")
 pg.setConfigOption("foreground", "k")
 
@@ -283,24 +296,115 @@ class UploadWorker(QRunnable):
             self.signals.finished.emit()
 
 
+# Выполняется на RP. Дочерний процесс удерживает блокировку до завершения.
+REMOTE_LAUNCHER = """\
+import fcntl
+import os
+import socket
+import subprocess
+import sys
+import time
+
+
+def control_listening():
+    try:
+        with socket.create_connection(("127.0.0.1", 5001), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def main():
+    if control_listening():
+        return
+
+    script, *script_args = sys.argv[1:]
+    folder = os.path.dirname(script)
+    log_path = os.path.join(folder, "PowerStab.log")
+    lock_path = os.path.join(folder, ".powerstab-control-5001.lock")
+    process = None
+
+    with open(lock_path, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            if control_listening():
+                return
+            if not os.path.isfile(script):
+                raise SystemExit(f"Script not found: {script}")
+
+            env = os.environ.copy()
+            rp_python = "/opt/redpitaya/lib/python"
+            previous_path = env.get("PYTHONPATH")
+            env["PYTHONPATH"] = (
+                f"{rp_python}:{previous_path}" if previous_path else rp_python
+            )
+            with open(log_path, "wb") as log:
+                process = subprocess.Popen(
+                    [sys.executable, "-u", script, *script_args],
+                    cwd=folder,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    pass_fds=(lock.fileno(),),
+                )
+
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if control_listening():
+            return
+        if process is not None and process.poll() is not None:
+            raise SystemExit(f"Script exited with code {process.returncode}. See {log_path}")
+        time.sleep(0.2)
+
+    raise SystemExit(f"Port 5001 did not open. See {log_path}")
+
+
+main()
+"""
+
+
 class StabSignals(QObject):
     reply = pyqtSignal(str, object)
     finished = pyqtSignal()
 
 
 class StabWorker(QRunnable):
-    def __init__(self, host, user, password):
+    def __init__(self, host, user, password, launch_command):
         super().__init__()
         self.host = host
         self.user = user
         self.password = password
+        self.launch_command = launch_command
         self.requests = queue.Queue()
         self.stopped = threading.Event()
         self.signals = StabSignals()
 
+    def ensure_remote_running(self, ssh):
+        _, stdout, stderr = ssh.exec_command(self.launch_command, timeout=20)
+        channel = stdout.channel
+        deadline = time.monotonic() + 20
+        try:
+            while not channel.exit_status_ready():
+                if self.stopped.wait(0.1):
+                    return
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out while starting the RP script.")
+
+            if channel.recv_exit_status() != 0:
+                error = stderr.read(4096).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(error or "RP did not confirm script startup.")
+        finally:
+            channel.close()
+
     @pyqtSlot()
     def run(self):
         ssh = None
+        startup_checked = False
         try:
             while not self.stopped.is_set():
                 try:
@@ -324,6 +428,19 @@ class StabWorker(QRunnable):
                             banner_timeout=3,
                             auth_timeout=3,
                         )
+
+                    if not startup_checked and not self.stopped.is_set():
+                        self.signals.reply.emit("status", {"starting": True})
+                        try:
+                            self.ensure_remote_running(ssh)
+                        except (OSError, EOFError, RuntimeError, paramiko.SSHException) as exc:
+                            if not self.stopped.is_set():
+                                self.signals.reply.emit("status", {"startup_error": str(exc)})
+                            return
+                        startup_checked = True
+
+                    if self.stopped.is_set():
+                        break
 
                     with ssh.get_transport().open_channel(
                         "direct-tcpip",
@@ -353,6 +470,7 @@ class StabWorker(QRunnable):
 
 class TriggerWorkerSignals(QObject):
     finished = pyqtSignal()
+    listening = pyqtSignal()
     data = pyqtSignal(object, object)
     connected = pyqtSignal(bool)
     save_error = pyqtSignal(str)
@@ -361,7 +479,7 @@ class TriggerWorkerSignals(QObject):
 class TriggerWorker(QRunnable):
     def __init__(
         self, rp_ip, pc_ip, dec, trig_src, trig_lvl, trig_dly,
-        mode_ch1, mode_ch2, ch, remote_script="/root/stream.py",
+        mode_ch1, mode_ch2, ch, remote_script="/root/PowerStab.py",
     ):
         super().__init__()
         self.rp_ip = rp_ip
@@ -382,55 +500,24 @@ class TriggerWorker(QRunnable):
         self._is_running = True
         self.server_sock = None
         self.conn = None
-        self.client = None
-        self.stdin = None
-        self.stdout = None
-        self.stderr = None
 
         self.record_settings = None
         self.record_lock = threading.Lock()
         self.temp_file = None
         self.save_pool = ThreadPoolExecutor(max_workers=1)
 
-    def start_remote_stream(self):
-        self.client = paramiko.SSHClient()
-        self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        self.client.connect(
-            self.rp_ip,
-            username=self.ssh_user,
-            password=self.ssh_pass,
-            timeout=5,
-        )
-
-        kill_cmd = f"pkill -f {shlex.quote(self.remote_script)} || true"
-        _, stdout, _ = self.client.exec_command(kill_cmd)
-        stdout.channel.recv_exit_status()
-        time.sleep(0.3)
-
-        cmd = (
-            "PYTHONPATH=/opt/redpitaya/lib/python:$PYTHONPATH "
-            f"/usr/bin/python3 {shlex.quote(self.remote_script)} "
-            f"--pc-ip {shlex.quote(self.pc_ip)} "
-            f"--trig-lvl {self.trig_lvl} "
-            f"--trig-dly {self.trig_dly} "
-            f"--trig-src {shlex.quote(self.trig_src)} "
-            f"--dec {self.dec} "
-            f"--mode-ch1 {shlex.quote(self.mode_ch1)} "
-            f"--mode-ch2 {shlex.quote(self.mode_ch2)} "
-            f"--channels {shlex.quote(self.ch)}"
-        )
-        self.stdin, self.stdout, self.stderr = self.client.exec_command(cmd)
-
-        time.sleep(0.5)
-        check_cmd = f"pgrep -f {shlex.quote(self.remote_script)}"
-        _, stdout, _ = self.client.exec_command(check_cmd)
-        if stdout.channel.recv_exit_status() != 0:
-            try:
-                error = self.stderr.read().decode(errors="replace")
-            except Exception:
-                error = "<no stderr>"
-            raise RuntimeError(f"Remote stream failed to start:\n{error}")
-        print("Remote stream started.")
+    def remote_launch_command(self):
+        return shlex.join([
+            "/usr/bin/python3", "-c", REMOTE_LAUNCHER, self.remote_script,
+            "--pc-ip", self.pc_ip,
+            "--trig-lvl", str(self.trig_lvl),
+            "--trig-dly", str(self.trig_dly),
+            "--trig-src", self.trig_src,
+            "--dec", str(self.dec),
+            "--mode-ch1", self.mode_ch1,
+            "--mode-ch2", self.mode_ch2,
+            "--channels", self.ch,
+        ])
 
     def wait_connection(self):
         print("Waiting for Red Pitaya…")
@@ -477,15 +564,13 @@ class TriggerWorker(QRunnable):
                 packet = np.frombuffer(frame, dtype="<i2")
 
                 self.record_packet(frame)
+                area = measure_pulse2_area(packet[:N]) if self.ch != "CH2" else None
 
                 if dual_channel:
-                    area = find_second_front_window(packet[:N])
-                    area = impulse_power(area)
                     ch1 = packet[:N].astype(np.float32) / 8191 * scale1
                     ch2 = packet[N:].astype(np.float32) / 8191 * scale2
                     self.signals.data.emit((ch1, ch2), area)
                 else:
-                    area = impulse_power(find_second_front_window(packet)) if self.ch == "CH1" else None
                     signal = packet.astype(np.float32) / 8191 * scale_single
                     self.signals.data.emit(signal, area)
 
@@ -494,8 +579,6 @@ class TriggerWorker(QRunnable):
             self.conn.close()
         if self.server_sock is not None:
             self.server_sock.close()
-        if self.client is not None:
-            self.client.close()
 
     @pyqtSlot()
     def run(self):
@@ -510,6 +593,9 @@ class TriggerWorker(QRunnable):
                 if self._is_running:
                     print(f"[TriggerWorker] listen failed: {exc}")
                 return
+
+            if self._is_running:
+                self.signals.listening.emit()
 
             while self._is_running:
                 self.wait_connection()
@@ -662,7 +748,7 @@ class TriggerWorker(QRunnable):
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.ip = "rp-f0fdf8.local"
+        self.ip = "192.168.54.228"
         self.IP = "192.168.55.224"
         self.remote_dir = "/root"
 
@@ -693,12 +779,12 @@ class MainWindow(QWidget):
 
         self.ip_input = QLineEdit(self.ip)
         self.ip_input.setFixedSize(110, 25)
-        self.ip_input.setPlaceholderText("rp-f0fdf8.local")
+        self.ip_input.setPlaceholderText("192.168.54.228")
         self.ip_input.textChanged.connect(self.on_ip_changed)
 
         self.IP_input = QLineEdit(self.IP)
         self.IP_input.setFixedSize(110, 25)
-        self.IP_input.setPlaceholderText("192.168.5.224")
+        self.IP_input.setPlaceholderText("192.168.55.224")
         self.IP_input.textChanged.connect(self.on_IP_changed)
 
         self.dec_input = QComboBox()
@@ -732,7 +818,7 @@ class MainWindow(QWidget):
         self.trig_lvl = QDoubleSpinBox()
         self.trig_lvl.setFixedSize(60, 25)
         self.trig_lvl.setRange(-20, 20)
-        self.trig_lvl.setValue(2.0)
+        self.trig_lvl.setValue(1.0)
 
         self.trig_dly = QSpinBox()
         self.trig_dly.setFixedSize(60, 25)
@@ -776,7 +862,7 @@ class MainWindow(QWidget):
 
         self.script_name_input = QLineEdit("PowerStab.py")
         self.script_name_input.setFixedSize(160, 25)
-        self.script_name_input.setPlaceholderText("stream.py")
+        self.script_name_input.setPlaceholderText("PowerStab.py")
         self.script_name_input.setToolTip("Script filename on Red Pitaya (/root)")
         self.script_button = QPushButton("⚙")
         self.script_button.setFixedSize(32, 25)
@@ -865,7 +951,9 @@ class MainWindow(QWidget):
         self.connection_button.setEnabled(not self.disconnect_pending)
         self.save_checkbox.setEnabled(not self.disconnect_pending)
         for field in (
-            self.ip_input, self.ch_input, self.mode_ch1_input, self.mode_ch2_input
+            self.ip_input, self.IP_input, self.dec_input, self.trig_input,
+            self.trig_lvl, self.trig_dly, self.ch_input, self.mode_ch1_input,
+            self.mode_ch2_input, self.script_name_input,
         ):
             field.setEnabled(not active)
         self.update_lock_button()
@@ -936,6 +1024,14 @@ class MainWindow(QWidget):
         if self.stab_worker is None or self.stab_worker.stopped.is_set():
             return
 
+        if reply.get("starting"):
+            self.stab_status.setText("PI control: checking RP startup…")
+            return
+        if "startup_error" in reply:
+            print(f"[RP startup] {reply['startup_error']}", file=sys.stderr)
+            self.stab_status.setText("RP startup failed. See the console.")
+            return
+
         if cmd != "status":
             self.stab_pending = False
 
@@ -963,7 +1059,8 @@ class MainWindow(QWidget):
         self.stab_ready = False
         self.stab_pending = False
         self.stab_enabled = False
-        self.stab_status.setText("PI control: disconnected")
+        if self.disconnect_pending or self.trigger_worker is None:
+            self.stab_status.setText("PI control: disconnected")
         self.refresh_disconnected()
 
     def open_upload_dialog(self):
@@ -1059,14 +1156,25 @@ class MainWindow(QWidget):
         if not self.ip_input.text().strip():
             QMessageBox.warning(self, "RP IP", "Enter the Red Pitaya address.")
             return
+        if not self.IP_input.text().strip():
+            QMessageBox.warning(self, "PC IP", "Enter the PC address for the data stream.")
+            return
+
+        script_name = self.script_name_input.text().strip()
+        if (
+            not script_name or "/" in script_name or "\\" in script_name
+            or script_name in (".", "..")
+        ):
+            QMessageBox.warning(self, "Script", "Enter the script filename on Red Pitaya.")
+            return
 
         self.frame_counter = 0
         self.last_frame_time = None
         self.wave_connected = False
         self.disconnect_pending = False
-        self._launch_trigger_worker()
+        self._launch_trigger_worker(f"{self.remote_dir}/{script_name}")
 
-    def _launch_trigger_worker(self):
+    def _launch_trigger_worker(self, remote_script):
         worker = TriggerWorker(
             rp_ip=self.ip_input.text().strip(),
             pc_ip=self.IP_input.text().strip(),
@@ -1077,8 +1185,10 @@ class MainWindow(QWidget):
             mode_ch1=self.mode_ch1_input.currentText(),
             mode_ch2=self.mode_ch2_input.currentText(),
             ch=self.ch_input.currentText(),
+            remote_script=remote_script,
         )
         worker.signals.finished.connect(self._on_worker_finished)
+        worker.signals.listening.connect(self.start_stab_worker)
         worker.signals.connected.connect(self.on_wave_connected)
         worker.signals.data.connect(self.update_plot_trigger)
         worker.signals.save_error.connect(self.on_save_error)
@@ -1086,12 +1196,23 @@ class MainWindow(QWidget):
         self.trigger_worker = worker
         self.toggle_saving(self.save_checkbox.isChecked())
 
-        self.stab_worker = StabWorker(worker.rp_ip, worker.ssh_user, worker.ssh_pass)
+        self.update_connection_button()
+        self.threadpool.start(worker)
+
+    @pyqtSlot()
+    def start_stab_worker(self):
+        worker = self.trigger_worker
+        if worker is None or self.stab_worker is not None or self.disconnect_pending:
+            return
+
+        self.stab_worker = StabWorker(
+            worker.rp_ip, worker.ssh_user, worker.ssh_pass,
+            worker.remote_launch_command(),
+        )
         self.stab_worker.signals.reply.connect(self.on_stab_reply)
         self.stab_worker.signals.finished.connect(self.on_stab_finished)
 
         self.update_connection_button()
-        self.threadpool.start(worker)
         self.threadpool.start(self.stab_worker)
 
     def stop_workers(self):
@@ -1101,6 +1222,7 @@ class MainWindow(QWidget):
         self.disconnect_pending = True
         self.wave_connected = False
         self.stab_ready = False
+        self.stab_status.setText("PI control: disconnected")
         self.update_connection_button()
         self.save_checkbox.setChecked(False)
 

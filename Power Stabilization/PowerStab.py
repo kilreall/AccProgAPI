@@ -11,7 +11,6 @@ import argparse
 import os
 import signal
 import atexit
-from scipy.signal import find_peaks
 import json
 import socketserver
 
@@ -51,16 +50,37 @@ def impulse_power(signal):
 
     return full_energy
 
+
+def find_gradient_peaks(gradient, threshold, min_distance):
+    slope = np.diff(gradient)
+    changes = np.flatnonzero(slope)
+    rising, falling = changes[:-1], changes[1:]
+    is_maximum = (slope[rising] > 0) & (slope[falling] < 0)
+
+    # Для плоской вершины берём середину с округлением вниз.
+    peaks = (rising[is_maximum] + 1 + falling[is_maximum]) // 2
+    peaks = peaks[gradient[peaks] >= threshold]
+    if peaks.size < 2:
+        return peaks
+
+    # Сначала оставляем самые высокие максимумы градиента.
+    order = np.argsort(gradient[peaks])[::-1]
+    left = np.searchsorted(peaks, peaks - min_distance, side="right")
+    right = np.searchsorted(peaks, peaks + min_distance, side="left")
+    keep = np.ones(peaks.size, dtype=bool)
+    for i in order:
+        if keep[i]:
+            keep[left[i]:i] = False
+            keep[i + 1:right[i]] = False
+    return peaks[keep]
+
+
 def find_second_front_window(ch1, threshold=82, min_distance=100):
     x = np.asarray(ch1, dtype=np.int32)
     if x.size < 400:
         return None
 
-    fronts, _ = find_peaks(
-        np.gradient(x),
-        height=threshold,
-        distance=min_distance,
-    )
+    fronts = find_gradient_peaks(np.gradient(x), threshold, min_distance)
     if fronts.size < 2:
         return None
 
@@ -115,8 +135,7 @@ args = parser.parse_args()
 stab_lock = threading.Lock()
 stab_settings = None  # None означает, что ПИ выключен
 stab_run = 0          # номер запуска, чтобы сбрасывать интегратор
-last_pulse2_area = None
-last_out2_v = None
+last_out2_v = None  # None означает, что OUT2 выключен
 
 TRIGGER_MAP = {
     "CHA_PE": rp.RP_TRIG_SRC_CHA_PE,
@@ -166,7 +185,7 @@ def check_rp(result, operation):
 ### Commands controller
 
 def control_command(request):
-    global stab_settings, stab_run
+    global stab_settings, stab_run, last_out2_v
 
     if not isinstance(request, dict):
         raise ValueError("Ожидается JSON-объект")
@@ -192,12 +211,14 @@ def control_command(request):
             stab_settings = target, kp, ki
             stab_run += 1
         elif cmd == "stop_stab":
+            # Отключаем OUT2 под той же блокировкой, что и при записи команды ПИ.
+            check_rp(rp.rp_GenOutDisable(out_ch), "Выключение OUT2")
             stab_settings = None
+            last_out2_v = None
 
         return {
             "ok": True,
             "stab_enabled": stab_settings is not None,
-            "pulse2_area": last_pulse2_area,
             "out2_v": last_out2_v,
         }
 
@@ -216,7 +237,7 @@ class ControlHandler(socketserver.StreamRequestHandler):
                 raise ValueError("Ожидается одна строка JSON")
 
             response = control_command(json.loads(line))
-        except (ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
+        except (ValueError, KeyError, TypeError, OverflowError, OSError, RuntimeError) as exc:
             response = {"ok": False, "error": str(exc)}
 
         try:
@@ -228,6 +249,8 @@ class ControlHandler(socketserver.StreamRequestHandler):
 ### Acquisition
 
 def acquisition():
+    global last_out2_v
+
     channels = {
         "CH1": (rp.RP_CH_1,),
         "CH2": (rp.RP_CH_2,),
@@ -239,7 +262,6 @@ def acquisition():
     out_cmd = 0.0
     out_min, out_max = -1.0, 1.0  # пределы команды из прежнего скрипта
     active_run = -1
-    dac_started = False
 
 
 
@@ -301,13 +323,6 @@ def acquisition():
                     pass
 
         with stab_lock:
-
-            last_pulse2_area = (
-                float(pulse2_area)
-                if np.isfinite(pulse2_area) and pulse2_area > 0
-                else None
-            )
-
             if (
                 stab_settings is not None
                 and np.isfinite(pulse2_area)
@@ -326,8 +341,9 @@ def acquisition():
 
                 if np.isfinite(requested):
                     out_cmd = float(np.clip(requested, out_min, out_max))
+                    start_dac = last_out2_v is None
 
-                    if not dac_started:
+                    if start_dac:
                         check_rp(
                             rp.rp_GenWaveform(out_ch, rp.RP_WAVEFORM_DC),
                             "Режим DC на OUT2",
@@ -336,10 +352,9 @@ def acquisition():
 
                     check_rp(rp.rp_GenOffset(out_ch, out_cmd), "Обновление OUT2")
 
-                    if not dac_started:
+                    if start_dac:
                         check_rp(rp.rp_GenOutEnable(out_ch), "Включение OUT2")
                         check_rp(rp.rp_GenTriggerOnly(out_ch), "Запуск OUT2")
-                        dac_started = True
                     
                     last_out2_v = out_cmd
 
