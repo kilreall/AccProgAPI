@@ -1,3 +1,4 @@
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from tempfile import NamedTemporaryFile
@@ -16,6 +17,7 @@ import numpy as np
 import paramiko
 import pyqtgraph as pg
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QFontDatabase, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -30,6 +32,7 @@ from PyQt5.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -318,7 +321,6 @@ def main():
 
     script, *script_args = sys.argv[1:]
     folder = os.path.dirname(script)
-    log_path = os.path.join(folder, "PowerStab.log")
     lock_path = os.path.join(folder, ".powerstab-control-5001.lock")
     process = None
 
@@ -339,27 +341,26 @@ def main():
             env["PYTHONPATH"] = (
                 f"{rp_python}:{previous_path}" if previous_path else rp_python
             )
-            with open(log_path, "wb") as log:
-                process = subprocess.Popen(
-                    [sys.executable, "-u", script, *script_args],
-                    cwd=folder,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                    pass_fds=(lock.fileno(),),
-                )
+            process = subprocess.Popen(
+                [sys.executable, "-u", script, *script_args],
+                cwd=folder,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                pass_fds=(lock.fileno(),),
+            )
 
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         if control_listening():
             return
         if process is not None and process.poll() is not None:
-            raise SystemExit(f"Script exited with code {process.returncode}. See {log_path}")
+            raise SystemExit(f"Script exited with code {process.returncode}.")
         time.sleep(0.2)
 
-    raise SystemExit(f"Port 5001 did not open. See {log_path}")
+    raise SystemExit("Port 5001 did not open.")
 
 
 main()
@@ -425,6 +426,8 @@ class StabWorker(QRunnable):
     def run(self):
         ssh = None
         startup_checked = False
+        log_cursor = 0
+        log_stream_id = None
         try:
             while not self.stopped.is_set():
                 try:
@@ -472,10 +475,17 @@ class StabWorker(QRunnable):
                         timeout=3,
                     ) as channel:
                         channel.settimeout(3)
-                        line = json.dumps(request, allow_nan=False) + "\n"
+                        request_with_log = {
+                            **request, "log_after": log_cursor, "log_stream_id": log_stream_id,
+                        }
+                        line = json.dumps(request_with_log, allow_nan=False) + "\n"
                         channel.sendall(line.encode("utf-8"))
                         with channel.makefile("rb") as stream:
                             reply = json.loads(stream.readline())
+
+                    if reply.get("ok") and "log_cursor" in reply:
+                        log_cursor = reply["log_cursor"]
+                        log_stream_id = reply["stream_id"]
 
                     if request["cmd"] == "shutdown_if_unlocked" and reply.get("shutdown"):
                         command = shlex.join([
@@ -814,6 +824,7 @@ class MainWindow(QWidget):
         self.trigger_worker = None
         self.last_frame_time = None
         self.frame_counter = 0
+        self.pulse_area_history = deque(maxlen=200)
         self.wave_connected = False
         self.disconnect_pending = False
 
@@ -880,7 +891,7 @@ class MainWindow(QWidget):
         self.trig_dly = QSpinBox()
         self.trig_dly.setFixedSize(60, 25)
         self.trig_dly.setRange(-8192, 100000)
-        self.trig_dly.setValue(-6800)
+        self.trig_dly.setValue(0)
 
         self.connection_button = QPushButton("Connect")
         self.connection_button.clicked.connect(self.toggle_connection)
@@ -900,6 +911,11 @@ class MainWindow(QWidget):
 
         self.lock_button = QPushButton("Lock")
         self.lock_button.clicked.connect(self.toggle_lock)
+        self.lock_button.setToolTip("Start PI using the current Power, Ki and Kp.")
+        self.load_button.setToolTip("Send the acquisition settings to Red Pitaya.")
+        self.area_input.valueChanged.connect(self.update_lock_button)
+        self.ki_input.textChanged.connect(self.update_lock_button)
+        self.kp_input.textChanged.connect(self.update_lock_button)
         self.stab_status = QLabel("PI control: disconnected")
         self.pulse_area_label = QLabel("Pulse area: —")
         self.stab_status.setWordWrap(True)
@@ -983,9 +999,34 @@ class MainWindow(QWidget):
         save_row.addWidget(self.save_checkbox)
         left_layout.addLayout(save_row)
 
+        self.plot_widget_area = pg.PlotWidget()
+        self.plot_widget_area.setFixedHeight(140)
+        self.plot_widget_area.setLabel("bottom", "Frame")
+        self.plot_widget_area.setLabel("left", "ADC counts × samples")
+        self.plot_widget_area.showGrid(x=True, y=True, alpha=0.25)
+        self.area_curve = self.plot_widget_area.plot(pen=pg.mkPen(color="b", width=1.5))
+
+        self.clear_area_button = QPushButton("Clear")
+        self.clear_area_button.clicked.connect(self.clear_area_plot)
+        area_row = QHBoxLayout()
+        area_row.addWidget(QLabel("Second pulse area"))
+        area_row.addStretch()
+        area_row.addWidget(self.clear_area_button)
+
+        self.rp_log = QPlainTextEdit()
+        self.rp_log.setReadOnly(True)
+        self.rp_log.setMaximumBlockCount(1000)
+        self.rp_log.setMaximumHeight(150)
+        self.rp_log.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self.rp_log.setPlaceholderText("Waiting for messages from Red Pitaya…")
+
         right_layout = QVBoxLayout()
-        right_layout.addWidget(self.plot_widget_ch1)
-        right_layout.addWidget(self.plot_widget_ch2)
+        right_layout.addWidget(self.plot_widget_ch1, 1)
+        right_layout.addWidget(self.plot_widget_ch2, 1)
+        right_layout.addLayout(area_row)
+        right_layout.addWidget(self.plot_widget_area)
+        right_layout.addWidget(QLabel("Red Pitaya log"))
+        right_layout.addWidget(self.rp_log)
 
         main_layout = QHBoxLayout()
         main_layout.addWidget(left_widget)
@@ -1023,10 +1064,10 @@ class MainWindow(QWidget):
         ready = self.stab_ready and not self.stab_pending and not self.disconnect_pending
         profile = self.current_profile or {}
         next_profile = profile.get("pending") or profile
-        capture, pi = next_profile.get("capture"), next_profile.get("pi")
+        capture = next_profile.get("capture")
         can_start = (
             capture is not None and capture["channels"] != "CH2"
-            and pi is not None and pi["setpoint_area"] > 0
+            and self.read_pi_inputs() is not None
         )
         self.lock_button.setEnabled(ready and (self.stab_enabled or can_start))
         self.load_button.setEnabled(ready)
@@ -1050,18 +1091,23 @@ class MainWindow(QWidget):
             self.update_connection_button()
 
     def start_stab(self):
-        self.send_stab({"cmd": "start_stab"})
+        pi = self.read_pi_inputs()
+        if pi is not None:
+            self.send_stab({"cmd": "start_stab", "pi": pi})
 
-    def load_settings(self):
+    def read_pi_inputs(self):
+        target = self.area_input.value()
         try:
             kp = float(self.kp_input.text().replace(",", "."))
             ki = float(self.ki_input.text().replace(",", "."))
-            if not np.isfinite([kp, ki]).all():
-                raise ValueError
         except ValueError:
-            QMessageBox.warning(self, "PI Settings", "Enter valid values for Ki and Kp.")
-            return
+            return None
 
+        if target <= 0 or not np.isfinite([target, kp, ki]).all():
+            return None
+        return {"setpoint_area": target, "kp": kp, "ki": ki}
+
+    def load_settings(self):
         self.send_stab({
             "cmd": "load_settings",
             "capture": {
@@ -1073,7 +1119,6 @@ class MainWindow(QWidget):
                 "trig_lvl": self.trig_lvl.value(),
                 "trig_dly": self.trig_dly.value(),
             },
-            "pi": {"setpoint_area": self.area_input.value(), "kp": kp, "ki": ki},
         })
 
     def show_current_settings(self, reply):
@@ -1087,12 +1132,6 @@ class MainWindow(QWidget):
         self.trig_dly.setValue(capture["trig_dly"])
         if reply.get("pc_ip"):
             self.IP_input.setText(reply["pc_ip"])
-
-        pi = reply["pi"]
-        if pi is not None:
-            self.area_input.setValue(pi["setpoint_area"])
-            self.kp_input.setText(str(pi["kp"]))
-            self.ki_input.setText(str(pi["ki"]))
 
     def send_stab(self, request):
         worker = self.stab_worker
@@ -1113,6 +1152,9 @@ class MainWindow(QWidget):
         if self.stab_worker is None or self.stab_worker.stopped.is_set():
             return
 
+        if reply.get("log_lines"):
+            self.append_rp_log("\n".join(reply["log_lines"]) + "\n")
+
         if cmd == "shutdown_if_unlocked":
             if not reply.get("ok") or not isinstance(reply.get("shutdown"), bool):
                 print(f"[RP disconnect] {reply}", file=sys.stderr)
@@ -1126,6 +1168,7 @@ class MainWindow(QWidget):
             return
         if "startup_error" in reply:
             print(f"[RP startup] {reply['startup_error']}", file=sys.stderr)
+            self.append_rp_log(f"[RP startup] {reply['startup_error']}\n")
             self.stab_status.setText("RP startup failed. See the console.")
             return
         if self.disconnect_pending:
@@ -1134,16 +1177,24 @@ class MainWindow(QWidget):
         if cmd != "status":
             self.stab_pending = False
 
-        self.stab_ready = bool(reply.get("ok")) and "capture" in reply
+        self.stab_ready = (
+            bool(reply.get("ok"))
+            and reply.get("pi_on_lock") is True
+            and reply.get("log_in_memory") is True
+        )
         if self.stab_ready:
             previous = self.current_profile or {}
             self.current_profile = reply
             self.stab_enabled = reply["stab_enabled"]
-            if (
-                previous.get("stream_id") != reply["stream_id"]
-                or previous.get("profile_revision") != reply["profile_revision"]
-            ):
+            new_connection = previous.get("stream_id") != reply["stream_id"]
+            if new_connection or previous.get("profile_revision") != reply["profile_revision"]:
                 self.show_current_settings(reply)
+
+            pi = reply["pi"]
+            if new_connection and self.stab_enabled and pi is not None:
+                self.area_input.setValue(pi["setpoint_area"])
+                self.kp_input.setText(str(pi["kp"]))
+                self.ki_input.setText(str(pi["ki"]))
 
             out = reply.get("out2_v")
             out_text = "—" if out is None else f"{out:+.5f} V"
@@ -1168,9 +1219,7 @@ class MainWindow(QWidget):
                 if pending["capture"]["channels"] == "CH2":
                     lines.append("CH2 settings queued. Use Load while unlocked.")
                 else:
-                    lines.append("Settings queued for the next Lock.")
-            elif reply["pi"] is None or reply["pi"]["setpoint_area"] <= 0:
-                lines.append("Load a positive setpoint to enable Lock.")
+                    lines.append("Capture settings queued for the next Lock.")
             if self.control_error:
                 lines.append(self.control_error)
             self.stab_status.setText("\n".join(lines))
@@ -1316,6 +1365,8 @@ class MainWindow(QWidget):
         self.plot_stream = None
         self.control_error = ""
         self.connection_error = ""
+        self.rp_log.clear()
+        self.clear_area_plot()
         self.frame_counter = 0
         self.last_frame_time = None
         self.wave_connected = False
@@ -1364,6 +1415,16 @@ class MainWindow(QWidget):
         self.update_connection_button()
         self.threadpool.start(self.stab_worker)
 
+    @pyqtSlot(str)
+    def append_rp_log(self, text):
+        scrollbar = self.rp_log.verticalScrollBar()
+        follow = scrollbar.value() == scrollbar.maximum()
+        cursor = self.rp_log.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        cursor.insertText(text)
+        if follow:
+            scrollbar.setValue(scrollbar.maximum())
+
     def stop_workers(self, stop_remote=True):
         if self.disconnect_pending:
             return
@@ -1408,6 +1469,28 @@ class MainWindow(QWidget):
             self.wave_connected = False
         self.update_connection_button()
 
+    @pyqtSlot()
+    def clear_area_plot(self):
+        self.pulse_area_history.clear()
+        self.area_curve.setData([], [])
+        self.plot_widget_area.enableAutoRange()
+
+    def update_area_plot(self, frame, area):
+        self.pulse_area_history.append((frame, np.nan if area is None else area))
+        frames, areas = np.asarray(self.pulse_area_history, dtype=float).T
+
+        # Значение кадра k показано горизонтальной ступенью от k до k + 1.
+        edges = np.append(frames, frames[-1] + 1)
+        step_x = np.repeat(edges, 2)[1:-1]
+        step_y = np.repeat(areas, 2)
+        self.area_curve.setData(step_x, step_y, connect="finite")
+
+        valid = areas[np.isfinite(areas)]
+        if valid.size:
+            low, high = float(valid.min()), float(valid.max())
+            margin = max(0.5, 0.1 * (high - low))
+            self.plot_widget_area.setYRange(low - margin, high + margin, padding=0)
+
     @pyqtSlot(object, object, object)
     def update_plot_trigger(self, data, area, stream):
         if not self.wave_connected or self.disconnect_pending:
@@ -1432,6 +1515,7 @@ class MainWindow(QWidget):
             print(f"Frame {self.frame_counter}: {dt:.3f} ms")
 
         self.last_frame_time = now
+        self.update_area_plot(self.frame_counter, area)
         self.frame_counter += 1
 
         if channels == "CH1+CH2":

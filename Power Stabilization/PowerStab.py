@@ -14,7 +14,10 @@ import atexit
 import json
 import socketserver
 import struct
+from collections import deque
 from concurrent.futures import Future
+
+log_messages = deque(maxlen=256)
 
 def impulse_power(signal):
  
@@ -87,6 +90,14 @@ def find_second_front_window(ch1, threshold=82, min_distance=100):
     return x[start:stop]
 
 
+def log_message(message):
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"{timestamp} {message}"
+    sequence = log_messages[-1][0] + 1 if log_messages else 1
+    log_messages.append((sequence, line))
+    print(line, flush=True)
+
+
 def _release_rp():
     try:
         rp.rp_Release()
@@ -133,7 +144,7 @@ parser.add_argument("--channels")
 args = parser.parse_args()
 
 capture_settings = None
-loaded_pi = None
+last_pi = None
 pending_settings = None
 capture_revision = 0
 profile_revision = 0
@@ -214,8 +225,8 @@ def read_capture_settings(settings):
 def read_pi_settings(settings):
     target = float(settings["setpoint_area"])
     kp, ki = float(settings["kp"]), float(settings["ki"])
-    if target < 0 or not np.isfinite([target, kp, ki]).all():
-        raise ValueError("Use a nonnegative setpoint and finite Kp and Ki.")
+    if target <= 0 or not np.isfinite([target, kp, ki]).all():
+        raise ValueError("Use a positive setpoint and finite Kp and Ki.")
     return {"setpoint_area": target, "kp": kp, "ki": ki}
 
 
@@ -233,8 +244,8 @@ class AcquisitionError(RuntimeError):
     pass
 
 
-def apply_settings(capture, pi):
-    global capture_settings, loaded_pi, capture_revision, profile_revision, pulse_state
+def apply_capture_settings(capture):
+    global capture_settings, capture_revision, profile_revision, pulse_state
 
     if capture != capture_settings:
         capture_revision += 1
@@ -246,17 +257,16 @@ def apply_settings(capture, pi):
                 configure_acquisition(capture_settings)
             except RuntimeError as rollback_error:
                 raise AcquisitionError("Unable to restore previous capture settings") from rollback_error
-            print(f"[RP] Capture settings rejected: {exc}", flush=True)
+            log_message(f"[RP] Capture settings rejected: {exc}")
             raise RuntimeError("Capture settings rejected. Previous settings restored.") from exc
         capture_settings = capture
         pulse_state = "waiting"
 
-    loaded_pi = pi
     profile_revision += 1
 
 
 def control_command(request):
-    global stab_settings, stab_run, last_out2_v, pending_settings, pulse_state
+    global stab_settings, stab_run, last_out2_v, pending_settings, pulse_state, last_pi
 
     if not isinstance(request, dict):
         raise ValueError("Expected a JSON object.")
@@ -264,57 +274,72 @@ def control_command(request):
     cmd = request.get("cmd")
     if cmd == "load_settings":
         capture = read_capture_settings(request["capture"])
-        pi = read_pi_settings(request["pi"])
 
         if stab_settings is None:
-            apply_settings(capture, pi)
+            apply_capture_settings(capture)
             pending_settings = None
+            log_message("[RP] Capture settings loaded.")
         else:
-            pending_settings = {"capture": capture, "pi": pi}
+            pending_settings = {"capture": capture}
+            log_message("[RP] Capture settings queued for the next Lock.")
     elif cmd == "start_stab":
         if stab_settings is not None:
             raise ValueError("Unlock before starting PI again.")
 
-        capture = capture_settings
-        pi = loaded_pi
-        if pending_settings is not None:
-            capture, pi = pending_settings["capture"], pending_settings["pi"]
+        pi = read_pi_settings(request["pi"])
+        capture = pending_settings["capture"] if pending_settings is not None else capture_settings
 
         if capture["channels"] == "CH2":
             raise ValueError("PI requires CH1. Apply CH2-only settings with Load while unlocked.")
-        if pi is None or pi["setpoint_area"] <= 0:
-            raise ValueError("Load a positive setpoint before locking.")
-
         if pending_settings is not None:
-            apply_settings(capture, pi)
+            apply_capture_settings(capture)
             pending_settings = None
 
         stab_settings = pi["setpoint_area"], pi["kp"], pi["ki"]
+        last_pi = pi
         stab_run += 1
         pulse_state = "waiting"
+        log_message(
+            f"[PI] Lock armed. Power={pi['setpoint_area']:g}, "
+            f"Ki={pi['ki']:g}, Kp={pi['kp']:g}."
+        )
     elif cmd == "stop_stab":
         check_rp(rp.rp_GenOutDisable(out_ch), "Выключение OUT2")
         stab_settings = None
         last_out2_v = None
+        log_message("[PI] Unlock. OUT2 disabled.")
     elif cmd not in ("status", "shutdown_if_unlocked"):
         raise ValueError("Unknown command.")
 
-    return {
+    shutdown = cmd == "shutdown_if_unlocked" and stab_settings is None
+    if shutdown:
+        log_message("[RP] Disconnected while unlocked. Stopping.")
+
+    response = {
         "ok": True,
         "stab_enabled": stab_settings is not None,
-        "shutdown": cmd == "shutdown_if_unlocked" and stab_settings is None,
+        "shutdown": shutdown,
         "pid": os.getpid(),
         "out2_v": last_out2_v,
         "capture_phase": capture_phase,
         "pulse_state": pulse_state,
         "capture": capture_settings,
-        "pi": loaded_pi,
+        "pi": last_pi,
+        "pi_on_lock": True,
+        "log_in_memory": True,
         "pending": pending_settings,
         "profile_revision": profile_revision,
         "capture_revision": capture_revision,
         "stream_id": STREAM_ID,
         "pc_ip": args.pc_ip,
     }
+    if "log_after" in request:
+        after = request["log_after"]
+        if request.get("log_stream_id") != STREAM_ID or type(after) is not int:
+            after = 0
+        response["log_lines"] = [line for sequence, line in log_messages if sequence > after]
+        response["log_cursor"] = log_messages[-1][0] if log_messages else 0
+    return response
 
 
 class ShutdownRequested(Exception):
@@ -395,7 +420,8 @@ def acquisition():
     }
     adc_buffers = {channel: rp.i16Buffer(N) for channel in channel_map["CH1+CH2"]}
     integral = 0.0
-    out_min, out_max = -1.0, 1.0
+    last_output_log = 0.0
+    out_min, out_max = 0.0, 1.0
     active_run = -1
 
     while True:
@@ -501,6 +527,10 @@ def acquisition():
                     check_rp(rp.rp_GenTriggerOnly(out_ch), "Запуск OUT2")
                 
                 last_out2_v = out_cmd
+                now = time.monotonic()
+                if start_dac or now - last_output_log >= 1.0:
+                    log_message(f"[PI] OUT2 command = {out_cmd:+.5f} V")
+                    last_output_log = now
 
                 if not (
                     (requested > out_max and delta_i > 0)
@@ -546,6 +576,7 @@ check_rp(rp.rp_GenOutDisable(out_ch), "Выключение OUT2 при запу
 
 with ControlServer(("127.0.0.1", 5001), ControlHandler) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    log_message("[RP] Acquisition ready. Control port 5001 is listening.")
 
     if args.pc_ip:
         threading.Thread(target=sender, daemon=True).start()
@@ -554,6 +585,5 @@ with ControlServer(("127.0.0.1", 5001), ControlHandler) as server:
         acquisition()
     except ShutdownRequested:
         check_rp(rp.rp_AcqStop(), "Остановка захвата при отключении ПК")
-        print("[RP] Disconnected while unlocked. Stopping.", flush=True)
     finally:
         server.shutdown()
