@@ -7,6 +7,7 @@ import os
 import queue
 import shlex
 import socket
+import struct
 import sys
 import threading
 import time
@@ -39,28 +40,21 @@ from PyQt5.QtWidgets import (
 def impulse_power(signal):
  
     delta_max = 400
+    peak = int(np.argmax(signal))
+    steps = np.abs(np.diff(signal))
+    left_edges = np.flatnonzero(steps[:peak] > delta_max)
+    right_edges = np.flatnonzero(steps[peak:] > delta_max)
+    if not left_edges.size or not right_edges.size:
+        return np.nan
 
-    max_index = np.argmax(signal)
+    left_edge = int(left_edges[-1])
+    if left_edge == peak - 1:
+        left_edge = peak  # Как в прежнем поиске скачка перед максимумом.
+    left = left_edge - 7
+    right = peak + int(right_edges[0]) + 7
 
-    right = max_index
-    delta = abs(signal[right] - signal[right+1])
-    while 1:
-        if delta > delta_max:
-            break
-        right += 1
-        delta = abs(signal[right] - signal[right+1])
-    right += 7
-
-    left = max_index
-    delta = abs(signal[left] - signal[left-1])
-    while 1:
-        if delta > delta_max:
-            break
-        left -= 1
-        delta = abs(signal[left] - signal[left+1])
-    left -=7
-
-    if not (0 <= left < right < signal.size):
+    # Требуем обе границы и отдельные точки фона, даже у края буфера.
+    if left < 0 or right >= signal.size or left + 5 >= right - 4:
         return np.nan
 
     base = (signal[left] + signal[left+1] + signal[left+2] + signal[left+3] + signal[left+4] + signal[right-4] + signal[right-3] + signal[right-2] + signal[right-1] + signal[right])
@@ -86,11 +80,10 @@ def find_second_front_window(ch1, threshold=82, min_distance=100):
         return None
 
     front = int(fronts[1])
-    start, stop = front - 200, front + 200
-
-    if start < 0 or stop > x.size:
-        return None
-
+    # У границы кадра используем доступные точки. Границы импульса
+    # и наличие точек для подложки проверяются в impulse_power().
+    start = max(0, front - 200)
+    stop = min(x.size, front + 200)
     return x[start:stop]
 
 
@@ -111,6 +104,11 @@ pg.setConfigOption("background", "w")
 pg.setConfigOption("foreground", "k")
 
 N = 16384
+FRAME_HEADER = struct.Struct("!4sQIBBB")
+CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
+GAIN_MODES = ("LV", "HV")
+SCALE_V = {"HV": 20.0, "LV": 1.0}
+RP_VERSION_ERROR = "RP version mismatch. Stop the old process and run the paired PowerStab.py."
 
 
 def delta_encode(data):
@@ -367,6 +365,25 @@ def main():
 main()
 """
 
+REMOTE_WAIT_FOR_EXIT = """\
+import sys
+import time
+from pathlib import Path
+
+stat = Path("/proc") / str(int(sys.argv[1])) / "stat"
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline:
+    try:
+        state = stat.read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        break
+    if state == "Z":
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit("RP process did not exit within five seconds.")
+"""
+
 
 class StabSignals(QObject):
     reply = pyqtSignal(str, object)
@@ -385,19 +402,22 @@ class StabWorker(QRunnable):
         self.signals = StabSignals()
 
     def ensure_remote_running(self, ssh):
-        _, stdout, stderr = ssh.exec_command(self.launch_command, timeout=20)
+        self.run_remote_command(ssh, self.launch_command, timeout=20)
+
+    def run_remote_command(self, ssh, command, timeout):
+        _, stdout, stderr = ssh.exec_command(command, timeout=timeout)
         channel = stdout.channel
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + timeout
         try:
             while not channel.exit_status_ready():
                 if self.stopped.wait(0.1):
                     return
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("Timed out while starting the RP script.")
+                    raise TimeoutError("Timed out waiting for the RP command.")
 
             if channel.recv_exit_status() != 0:
                 error = stderr.read(4096).decode("utf-8", errors="replace").strip()
-                raise RuntimeError(error or "RP did not confirm script startup.")
+                raise RuntimeError(error or "RP did not confirm the command.")
         finally:
             channel.close()
 
@@ -429,7 +449,10 @@ class StabWorker(QRunnable):
                             auth_timeout=3,
                         )
 
-                    if not startup_checked and not self.stopped.is_set():
+                    if (
+                        not startup_checked and not self.stopped.is_set()
+                        and request["cmd"] != "shutdown_if_unlocked"
+                    ):
                         self.signals.reply.emit("status", {"starting": True})
                         try:
                             self.ensure_remote_running(ssh)
@@ -454,7 +477,13 @@ class StabWorker(QRunnable):
                         with channel.makefile("rb") as stream:
                             reply = json.loads(stream.readline())
 
-                except (OSError, EOFError, ValueError, paramiko.SSHException) as exc:
+                    if request["cmd"] == "shutdown_if_unlocked" and reply.get("shutdown"):
+                        command = shlex.join([
+                            "/usr/bin/python3", "-c", REMOTE_WAIT_FOR_EXIT, str(reply["pid"]),
+                        ])
+                        self.run_remote_command(ssh, command, timeout=7)
+
+                except (OSError, EOFError, ValueError, KeyError, RuntimeError, paramiko.SSHException) as exc:
                     if ssh is not None:
                         ssh.close()
                         ssh = None
@@ -462,6 +491,8 @@ class StabWorker(QRunnable):
 
                 if not self.stopped.is_set():
                     self.signals.reply.emit(request["cmd"], reply)
+                if request["cmd"] == "shutdown_if_unlocked":
+                    break
         finally:
             if ssh is not None:
                 ssh.close()
@@ -471,8 +502,9 @@ class StabWorker(QRunnable):
 class TriggerWorkerSignals(QObject):
     finished = pyqtSignal()
     listening = pyqtSignal()
-    data = pyqtSignal(object, object)
+    data = pyqtSignal(object, object, object)
     connected = pyqtSignal(bool)
+    protocol_error = pyqtSignal(str)
     save_error = pyqtSignal(str)
 
 
@@ -502,6 +534,7 @@ class TriggerWorker(QRunnable):
         self.conn = None
 
         self.record_settings = None
+        self.record_stream = None
         self.record_lock = threading.Lock()
         self.temp_file = None
         self.save_pool = ThreadPoolExecutor(max_workers=1)
@@ -535,13 +568,6 @@ class TriggerWorker(QRunnable):
                 return
 
     def receive_loop(self):
-        dual_channel = self.ch == "CH1+CH2"
-        frame_bytes = 2 * N * (2 if dual_channel else 1)
-
-        scale_v = {"HV": 20.0, "LV": 1.0}
-        scale1 = scale_v[self.mode_ch1]
-        scale2 = scale_v[self.mode_ch2]
-        scale_single = scale1 if self.ch == "CH1" else scale2
         buffer = bytearray()
 
         while self._is_running:
@@ -558,21 +584,39 @@ class TriggerWorker(QRunnable):
                 break
 
             buffer.extend(data)
-            while self._is_running and len(buffer) >= frame_bytes:
-                frame = buffer[:frame_bytes]
-                del buffer[:frame_bytes]
-                packet = np.frombuffer(frame, dtype="<i2")
+            while self._is_running and len(buffer) >= FRAME_HEADER.size:
+                magic, stream_id, revision, channel_code, gain1, gain2 = FRAME_HEADER.unpack_from(buffer)
+                if (
+                    magic != b"PSF1" or channel_code >= len(CHANNEL_MODES)
+                    or gain1 >= len(GAIN_MODES) or gain2 >= len(GAIN_MODES)
+                ):
+                    self._is_running = False
+                    message = RP_VERSION_ERROR if magic != b"PSF1" else "RP sent an invalid frame header."
+                    self.signals.protocol_error.emit(message)
+                    return
 
-                self.record_packet(frame)
-                area = measure_pulse2_area(packet[:N]) if self.ch != "CH2" else None
+                channels = CHANNEL_MODES[channel_code]
+                mode_ch1, mode_ch2 = GAIN_MODES[gain1], GAIN_MODES[gain2]
+                dual_channel = channels == "CH1+CH2"
+                frame_end = FRAME_HEADER.size + 2 * N * (2 if dual_channel else 1)
+                if len(buffer) < frame_end:
+                    break
+
+                frame = buffer[FRAME_HEADER.size:frame_end]
+                del buffer[:frame_end]
+                packet = np.frombuffer(frame, dtype="<i2")
+                stream = (stream_id, revision, channels, mode_ch1, mode_ch2)
+                self.record_packet(frame, stream)
+                area = measure_pulse2_area(packet[:N]) if channels != "CH2" else None
 
                 if dual_channel:
-                    ch1 = packet[:N].astype(np.float32) / 8191 * scale1
-                    ch2 = packet[N:].astype(np.float32) / 8191 * scale2
-                    self.signals.data.emit((ch1, ch2), area)
+                    ch1 = packet[:N].astype(np.float32) / 8191 * SCALE_V[mode_ch1]
+                    ch2 = packet[N:].astype(np.float32) / 8191 * SCALE_V[mode_ch2]
+                    self.signals.data.emit((ch1, ch2), area, stream)
                 else:
-                    signal = packet.astype(np.float32) / 8191 * scale_single
-                    self.signals.data.emit(signal, area)
+                    mode = mode_ch1 if channels == "CH1" else mode_ch2
+                    signal = packet.astype(np.float32) / 8191 * SCALE_V[mode]
+                    self.signals.data.emit(signal, area, stream)
 
     def cleanup(self):
         if self.conn is not None:
@@ -630,15 +674,23 @@ class TriggerWorker(QRunnable):
         # Вызывается под record_lock.
         raw_file = self.temp_file
         settings = self.record_settings
+        stream = self.record_stream
         self.temp_file = None
         self.record_settings = None
+        self.record_stream = None
         if raw_file is not None:
-            self.save_pool.submit(self.save_data, raw_file, settings)
+            self.save_pool.submit(self.save_data, raw_file, settings, stream)
 
-    def record_packet(self, frame):
+    def record_packet(self, frame, stream):
         with self.record_lock:
             if self.record_settings is None:
                 return
+
+            if self.record_stream is not None and self.record_stream != stream:
+                settings = self.record_settings
+                self._finish_recording()
+                self.record_settings = settings
+            self.record_stream = stream
 
             try:
                 if self.temp_file is None:
@@ -658,8 +710,9 @@ class TriggerWorker(QRunnable):
                     "Could not write the frame to the temporary file."
                 )
 
-    def save_data(self, raw_file, settings):
+    def save_data(self, raw_file, settings, stream):
         folder, q_ch1, q_ch2 = settings
+        channels = stream[2]
         raw_path = raw_file.name
         archive_path = None
 
@@ -671,7 +724,7 @@ class TriggerWorker(QRunnable):
         try:
             raw_file.close()
 
-            channel_count = 2 if self.ch == "CH1+CH2" else 1
+            channel_count = 2 if channels == "CH1+CH2" else 1
             frame_size = N * channel_count
             frame_count = os.path.getsize(raw_path) // (2 * frame_size)
             if frame_count == 0:
@@ -682,7 +735,7 @@ class TriggerWorker(QRunnable):
                 raw_path, dtype="<i2", count=frame_count * frame_size
             ).reshape(frame_count, channel_count, N)
 
-            if self.ch == "CH1+CH2":
+            if channels == "CH1+CH2":
                 fields = {
                     "CH1": encode(frames[:, 0], q_ch1),
                     "CH2": encode(frames[:, 1], q_ch2),
@@ -690,7 +743,7 @@ class TriggerWorker(QRunnable):
                     "quant_step_ch2_codes": q_ch2 or 1,
                 }
             else:
-                q = q_ch1 if self.ch == "CH1" else q_ch2
+                q = q_ch1 if channels == "CH1" else q_ch2
                 fields = {
                     "data": encode(frames[:, 0], q),
                     "quant_step_codes": q or 1,
@@ -768,6 +821,10 @@ class MainWindow(QWidget):
         self.stab_ready = False
         self.stab_enabled = False
         self.stab_pending = False
+        self.current_profile = None
+        self.plot_stream = None
+        self.control_error = ""
+        self.connection_error = ""
         self.initUI()
 
     def initUI(self):
@@ -827,6 +884,8 @@ class MainWindow(QWidget):
 
         self.connection_button = QPushButton("Connect")
         self.connection_button.clicked.connect(self.toggle_connection)
+        self.load_button = QPushButton("Load")
+        self.load_button.clicked.connect(self.load_settings)
 
         self.area_input = QDoubleSpinBox()
         self.area_input.setDecimals(2)
@@ -893,7 +952,10 @@ class MainWindow(QWidget):
             left_layout.addWidget(QLabel(label))
             left_layout.addWidget(field)
 
-        left_layout.addWidget(self.connection_button)
+        connection_row = QHBoxLayout()
+        connection_row.addWidget(self.connection_button)
+        connection_row.addWidget(self.load_button)
+        left_layout.addLayout(connection_row)
 
         pi_layout = QGridLayout()
         pi_layout.setHorizontalSpacing(8)
@@ -951,9 +1013,7 @@ class MainWindow(QWidget):
         self.connection_button.setEnabled(not self.disconnect_pending)
         self.save_checkbox.setEnabled(not self.disconnect_pending)
         for field in (
-            self.ip_input, self.IP_input, self.dec_input, self.trig_input,
-            self.trig_lvl, self.trig_dly, self.ch_input, self.mode_ch1_input,
-            self.mode_ch2_input, self.script_name_input,
+            self.ip_input, self.IP_input, self.script_name_input,
         ):
             field.setEnabled(not active)
         self.update_lock_button()
@@ -961,10 +1021,15 @@ class MainWindow(QWidget):
     def update_lock_button(self):
         self.lock_button.setText("Unlock" if self.stab_enabled else "Lock")
         ready = self.stab_ready and not self.stab_pending and not self.disconnect_pending
-        has_ch1 = self.ch_input.currentText() in ("CH1", "CH1+CH2")
-        self.lock_button.setEnabled(
-            ready and (self.stab_enabled or (self.wave_connected and has_ch1))
+        profile = self.current_profile or {}
+        next_profile = profile.get("pending") or profile
+        capture, pi = next_profile.get("capture"), next_profile.get("pi")
+        can_start = (
+            capture is not None and capture["channels"] != "CH2"
+            and pi is not None and pi["setpoint_area"] > 0
         )
+        self.lock_button.setEnabled(ready and (self.stab_enabled or can_start))
+        self.load_button.setEnabled(ready)
 
     def toggle_connection(self):
         if self.trigger_worker is not None or self.stab_worker is not None:
@@ -985,26 +1050,49 @@ class MainWindow(QWidget):
             self.update_connection_button()
 
     def start_stab(self):
+        self.send_stab({"cmd": "start_stab"})
+
+    def load_settings(self):
         try:
-            target = self.area_input.value()
             kp = float(self.kp_input.text().replace(",", "."))
             ki = float(self.ki_input.text().replace(",", "."))
-            if target <= 0 or not np.isfinite([target, kp, ki]).all():
+            if not np.isfinite([kp, ki]).all():
                 raise ValueError
         except ValueError:
-            QMessageBox.warning(
-                self,
-                "PI Settings",
-                "Enter a positive setpoint and valid values for Ki and Kp.",
-            )
+            QMessageBox.warning(self, "PI Settings", "Enter valid values for Ki and Kp.")
             return
 
         self.send_stab({
-            "cmd": "start_stab",
-            "setpoint_area": target,
-            "kp": kp,
-            "ki": ki,
+            "cmd": "load_settings",
+            "capture": {
+                "channels": self.ch_input.currentText(),
+                "mode_ch1": self.mode_ch1_input.currentText(),
+                "mode_ch2": self.mode_ch2_input.currentText(),
+                "dec": int(self.dec_input.currentText()),
+                "trig_src": self.trig_input.currentText(),
+                "trig_lvl": self.trig_lvl.value(),
+                "trig_dly": self.trig_dly.value(),
+            },
+            "pi": {"setpoint_area": self.area_input.value(), "kp": kp, "ki": ki},
         })
+
+    def show_current_settings(self, reply):
+        capture = reply["capture"]
+        self.ch_input.setCurrentText(capture["channels"])
+        self.mode_ch1_input.setCurrentText(capture["mode_ch1"])
+        self.mode_ch2_input.setCurrentText(capture["mode_ch2"])
+        self.dec_input.setCurrentText(str(capture["dec"]))
+        self.trig_input.setCurrentText(capture["trig_src"])
+        self.trig_lvl.setValue(capture["trig_lvl"])
+        self.trig_dly.setValue(capture["trig_dly"])
+        if reply.get("pc_ip"):
+            self.IP_input.setText(reply["pc_ip"])
+
+        pi = reply["pi"]
+        if pi is not None:
+            self.area_input.setValue(pi["setpoint_area"])
+            self.kp_input.setText(str(pi["kp"]))
+            self.ki_input.setText(str(pi["ki"]))
 
     def send_stab(self, request):
         worker = self.stab_worker
@@ -1016,6 +1104,7 @@ class MainWindow(QWidget):
         ):
             return
         self.stab_pending = True
+        self.control_error = ""
         self.update_lock_button()
         worker.requests.put_nowait(request)
 
@@ -1024,32 +1113,78 @@ class MainWindow(QWidget):
         if self.stab_worker is None or self.stab_worker.stopped.is_set():
             return
 
+        if cmd == "shutdown_if_unlocked":
+            if not reply.get("ok") or not isinstance(reply.get("shutdown"), bool):
+                print(f"[RP disconnect] {reply}", file=sys.stderr)
+                self.connection_error = "RP shutdown could not be confirmed. See the console."
+            return
+
         if reply.get("starting"):
+            if self.disconnect_pending:
+                return
             self.stab_status.setText("PI control: checking RP startup…")
             return
         if "startup_error" in reply:
             print(f"[RP startup] {reply['startup_error']}", file=sys.stderr)
             self.stab_status.setText("RP startup failed. See the console.")
             return
+        if self.disconnect_pending:
+            return
 
         if cmd != "status":
             self.stab_pending = False
 
-        self.stab_ready = bool(reply.get("ok"))
+        self.stab_ready = bool(reply.get("ok")) and "capture" in reply
         if self.stab_ready:
+            previous = self.current_profile or {}
+            self.current_profile = reply
             self.stab_enabled = reply["stab_enabled"]
+            if (
+                previous.get("stream_id") != reply["stream_id"]
+                or previous.get("profile_revision") != reply["profile_revision"]
+            ):
+                self.show_current_settings(reply)
+
             out = reply.get("out2_v")
             out_text = "—" if out is None else f"{out:+.5f} V"
             state = "enabled" if self.stab_enabled else "disabled"
-            self.stab_status.setText(f"PI: {state}\nOUT2: {out_text}")
+            if self.stab_enabled and out is None:
+                state = "armed"
+            lines = [f"PI: {state}", f"OUT2: {out_text}"]
+            if self.stab_enabled:
+                pulse_state = reply.get("pulse_state")
+                if pulse_state == "second_front_missing":
+                    lines.append("Second CH1 front not found in the capture.")
+                elif pulse_state == "incomplete":
+                    lines.append("Second CH1 pulse or its baseline is incomplete.")
+                elif out is None and reply.get("capture_phase") == "waiting_buffer":
+                    lines.append("Waiting for the ADC buffer to fill.")
+                elif out is None and pulse_state == "waiting" and reply.get("capture_phase") == "waiting_trigger":
+                    lines.append("Waiting for the trigger.")
+                elif out is None:
+                    lines.append("Waiting for a valid second CH1 pulse.")
+            pending = reply["pending"]
+            if pending is not None:
+                if pending["capture"]["channels"] == "CH2":
+                    lines.append("CH2 settings queued. Use Load while unlocked.")
+                else:
+                    lines.append("Settings queued for the next Lock.")
+            elif reply["pi"] is None or reply["pi"]["setpoint_area"] <= 0:
+                lines.append("Load a positive setpoint to enable Lock.")
+            if self.control_error:
+                lines.append(self.control_error)
+            self.stab_status.setText("\n".join(lines))
+        elif reply.get("ok"):
+            self.on_protocol_error(RP_VERSION_ERROR)
+            return
         else:
             error = str(reply.get("error") or "")
-            if error and error.isascii():
-                self.stab_status.setText(f"RP error: {error}")
-            else:
-                self.stab_status.setText("PI control: request failed")
-                if error:
-                    print(f"[PI control] {error}", file=sys.stderr)
+            message = f"RP error: {error}" if error.isascii() and error else "PI control: request failed"
+            if cmd != "status":
+                self.control_error = message
+            self.stab_status.setText(message)
+            if error and not error.isascii():
+                print(f"[PI control] {error}", file=sys.stderr)
 
         self.update_lock_button()
 
@@ -1060,8 +1195,17 @@ class MainWindow(QWidget):
         self.stab_pending = False
         self.stab_enabled = False
         if self.disconnect_pending or self.trigger_worker is None:
-            self.stab_status.setText("PI control: disconnected")
+            self.stab_status.setText(self.connection_error or "PI control: disconnected")
         self.refresh_disconnected()
+
+    @pyqtSlot(str)
+    def on_protocol_error(self, message):
+        if self.connection_error:
+            return
+        self.connection_error = message
+        print(f"[RP] {message}", file=sys.stderr)
+        self.stop_workers(stop_remote=False)
+        self.stab_status.setText(message)
 
     def open_upload_dialog(self):
         dialog = UploadDialog(
@@ -1168,6 +1312,10 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "Script", "Enter the script filename on Red Pitaya.")
             return
 
+        self.current_profile = None
+        self.plot_stream = None
+        self.control_error = ""
+        self.connection_error = ""
         self.frame_counter = 0
         self.last_frame_time = None
         self.wave_connected = False
@@ -1190,6 +1338,7 @@ class MainWindow(QWidget):
         worker.signals.finished.connect(self._on_worker_finished)
         worker.signals.listening.connect(self.start_stab_worker)
         worker.signals.connected.connect(self.on_wave_connected)
+        worker.signals.protocol_error.connect(self.on_protocol_error)
         worker.signals.data.connect(self.update_plot_trigger)
         worker.signals.save_error.connect(self.on_save_error)
 
@@ -1215,21 +1364,29 @@ class MainWindow(QWidget):
         self.update_connection_button()
         self.threadpool.start(self.stab_worker)
 
-    def stop_workers(self):
+    def stop_workers(self, stop_remote=True):
+        if self.disconnect_pending:
+            return
         if self.trigger_worker is None and self.stab_worker is None:
             return
 
         self.disconnect_pending = True
         self.wave_connected = False
         self.stab_ready = False
-        self.stab_status.setText("PI control: disconnected")
+        self.stab_status.setText(
+            "PI control: disconnecting…" if self.stab_worker is not None and stop_remote
+            else "PI control: disconnected"
+        )
         self.update_connection_button()
         self.save_checkbox.setChecked(False)
 
         if self.trigger_worker is not None:
             self.trigger_worker.stop()
         if self.stab_worker is not None:
-            self.stab_worker.stopped.set()
+            if stop_remote:
+                self.stab_worker.requests.put_nowait({"cmd": "shutdown_if_unlocked"})
+            else:
+                self.stab_worker.stopped.set()
 
     def closeEvent(self, event):
         self.stop_workers()
@@ -1240,7 +1397,7 @@ class MainWindow(QWidget):
         self.trigger_worker = None
         self.save_checkbox.setChecked(False)
         self.wave_connected = False
-        if self.stab_worker is not None:
+        if self.stab_worker is not None and not self.disconnect_pending:
             self.disconnect_pending = True
             self.stab_worker.stopped.set()
         self.refresh_disconnected()
@@ -1251,10 +1408,20 @@ class MainWindow(QWidget):
             self.wave_connected = False
         self.update_connection_button()
 
-    @pyqtSlot(object, object)
-    def update_plot_trigger(self, data, area):
+    @pyqtSlot(object, object, object)
+    def update_plot_trigger(self, data, area, stream):
         if not self.wave_connected or self.disconnect_pending:
             return
+
+        stream_id, revision, channels, _, _ = stream
+        profile = self.current_profile
+        if profile is not None and stream_id == profile["stream_id"] and revision < profile["capture_revision"]:
+            return
+        if stream != self.plot_stream:
+            self.plot1.setData([])
+            self.plot2.setData([])
+            self.last_frame_time = None
+            self.plot_stream = stream
 
         area_text = "—" if area is None else f"{area:.1f} ADC counts × samples"
         self.pulse_area_label.setText(f"Pulse area: {area_text}")
@@ -1267,12 +1434,11 @@ class MainWindow(QWidget):
         self.last_frame_time = now
         self.frame_counter += 1
 
-        channel = self.ch_input.currentText()
-        if channel == "CH1+CH2":
+        if channels == "CH1+CH2":
             ch1, ch2 = data
             self.plot1.setData(ch1)
             self.plot2.setData(ch2)
-        elif channel == "CH1":
+        elif channels == "CH1":
             self.plot1.setData(data)
         else:
             self.plot2.setData(data)

@@ -13,32 +13,27 @@ import signal
 import atexit
 import json
 import socketserver
+import struct
+from concurrent.futures import Future
 
 def impulse_power(signal):
  
     delta_max = 400
+    peak = int(np.argmax(signal))
+    steps = np.abs(np.diff(signal))
+    left_edges = np.flatnonzero(steps[:peak] > delta_max)
+    right_edges = np.flatnonzero(steps[peak:] > delta_max)
+    if not left_edges.size or not right_edges.size:
+        return np.nan
 
-    max_index = np.argmax(signal)
+    left_edge = int(left_edges[-1])
+    if left_edge == peak - 1:
+        left_edge = peak  # Как в прежнем поиске скачка перед максимумом.
+    left = left_edge - 7
+    right = peak + int(right_edges[0]) + 7
 
-    right = max_index
-    delta = abs(signal[right] - signal[right+1])
-    while 1:
-        if delta > delta_max:
-            break
-        right += 1
-        delta = abs(signal[right] - signal[right+1])
-    right += 7
-
-    left = max_index
-    delta = abs(signal[left] - signal[left-1])
-    while 1:
-        if delta > delta_max:
-            break
-        left -= 1
-        delta = abs(signal[left] - signal[left+1])
-    left -=7
-
-    if not (0 <= left < right < signal.size):
+    # Требуем обе границы и отдельные точки фона, даже у края буфера.
+    if left < 0 or right >= signal.size or left + 5 >= right - 4:
         return np.nan
 
     base = (signal[left] + signal[left+1] + signal[left+2] + signal[left+3] + signal[left+4] + signal[right-4] + signal[right-3] + signal[right-2] + signal[right-1] + signal[right])
@@ -85,11 +80,10 @@ def find_second_front_window(ch1, threshold=82, min_distance=100):
         return None
 
     front = int(fronts[1])
-    start, stop = front - 200, front + 200
-
-    if start < 0 or stop > x.size:
-        return None
-
+    # У границы кадра используем доступные точки. Границы импульса
+    # и наличие точек для подложки проверяются в impulse_power().
+    start = max(0, front - 200)
+    stop = min(x.size, front + 200)
     return x[start:stop]
 
 
@@ -117,6 +111,12 @@ signal.signal(signal.SIGTERM, _on_signal)
 N = 16384
 
 buffer = queue.Queue(maxsize=1)
+requests = queue.Queue()
+# Заголовок сообщает режим именно этого кадра, даже если на TCP ещё есть старые кадры.
+FRAME_HEADER = struct.Struct("!4sQIBBB")
+STREAM_ID = time.time_ns()
+CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
+GAIN_MODES = ("LV", "HV")
 
 parser = argparse.ArgumentParser()
 
@@ -132,7 +132,13 @@ parser.add_argument("--channels")
 
 args = parser.parse_args()
 
-stab_lock = threading.Lock()
+capture_settings = None
+loaded_pi = None
+pending_settings = None
+capture_revision = 0
+profile_revision = 0
+capture_phase = "starting"
+pulse_state = "waiting"
 stab_settings = None  # None означает, что ПИ выключен
 stab_run = 0          # номер запуска, чтобы сбрасывать интегратор
 last_out2_v = None  # None означает, что OUT2 выключен
@@ -143,8 +149,6 @@ TRIGGER_MAP = {
     "CHB_PE": rp.RP_TRIG_SRC_CHB_PE,
     "CHB_NE": rp.RP_TRIG_SRC_CHB_NE,
 }
-
-trig_cmd = TRIGGER_MAP[args.trig_src]
 
 TRIGGER_LEVEL_CHANNEL = {
     "CHA_PE": rp.RP_T_CH_1,
@@ -184,43 +188,159 @@ def check_rp(result, operation):
 
 ### Commands controller
 
+def read_capture_settings(settings):
+    channels = settings["channels"]
+    mode_ch1, mode_ch2 = settings["mode_ch1"], settings["mode_ch2"]
+    dec = settings["dec"]
+    trig_src = settings["trig_src"]
+    trig_lvl = float(settings["trig_lvl"])
+    trig_dly = settings["trig_dly"]
+
+    if channels not in CHANNEL_MODES or mode_ch1 not in MODE_MAP or mode_ch2 not in MODE_MAP:
+        raise ValueError("Invalid input channels or gain.")
+    if type(dec) is not int or dec not in DEC_MAP or trig_src not in TRIGGER_MAP:
+        raise ValueError("Invalid decimation or trigger source.")
+    if not np.isfinite(trig_lvl) or not -20 <= trig_lvl <= 20:
+        raise ValueError("Invalid trigger level.")
+    if type(trig_dly) is not int or not -8192 <= trig_dly <= 100000:
+        raise ValueError("Invalid trigger delay.")
+
+    return {
+        "channels": channels, "mode_ch1": mode_ch1, "mode_ch2": mode_ch2,
+        "dec": dec, "trig_src": trig_src, "trig_lvl": trig_lvl, "trig_dly": trig_dly,
+    }
+
+
+def read_pi_settings(settings):
+    target = float(settings["setpoint_area"])
+    kp, ki = float(settings["kp"]), float(settings["ki"])
+    if target < 0 or not np.isfinite([target, kp, ki]).all():
+        raise ValueError("Use a nonnegative setpoint and finite Kp and Ki.")
+    return {"setpoint_area": target, "kp": kp, "ki": ki}
+
+
+def configure_acquisition(settings):
+    check_rp(rp.rp_AcqSetGain(rp.RP_CH_1, MODE_MAP[settings["mode_ch1"]]), "Усиление CH1")
+    check_rp(rp.rp_AcqSetGain(rp.RP_CH_2, MODE_MAP[settings["mode_ch2"]]), "Усиление CH2")
+    check_rp(rp.rp_AcqSetDecimation(DEC_MAP[settings["dec"]]), "Децимация")
+    check_rp(rp.rp_AcqSetAveraging(True), "Усреднение")
+    level_channel = TRIGGER_LEVEL_CHANNEL[settings["trig_src"]]
+    check_rp(rp.rp_AcqSetTriggerLevel(level_channel, settings["trig_lvl"]), "Уровень триггера")
+    check_rp(rp.rp_AcqSetTriggerDelay(settings["trig_dly"]), "Задержка триггера")
+
+
+class AcquisitionError(RuntimeError):
+    pass
+
+
+def apply_settings(capture, pi):
+    global capture_settings, loaded_pi, capture_revision, profile_revision, pulse_state
+
+    if capture != capture_settings:
+        capture_revision += 1
+        check_rp(rp.rp_AcqStop(), "Остановка захвата для настройки")
+        try:
+            configure_acquisition(capture)
+        except RuntimeError as exc:
+            try:
+                configure_acquisition(capture_settings)
+            except RuntimeError as rollback_error:
+                raise AcquisitionError("Unable to restore previous capture settings") from rollback_error
+            print(f"[RP] Capture settings rejected: {exc}", flush=True)
+            raise RuntimeError("Capture settings rejected. Previous settings restored.") from exc
+        capture_settings = capture
+        pulse_state = "waiting"
+
+    loaded_pi = pi
+    profile_revision += 1
+
+
 def control_command(request):
-    global stab_settings, stab_run, last_out2_v
+    global stab_settings, stab_run, last_out2_v, pending_settings, pulse_state
 
     if not isinstance(request, dict):
-        raise ValueError("Ожидается JSON-объект")
+        raise ValueError("Expected a JSON object.")
 
     cmd = request.get("cmd")
+    if cmd == "load_settings":
+        capture = read_capture_settings(request["capture"])
+        pi = read_pi_settings(request["pi"])
 
-    if cmd == "start_stab":
-        if args.channels not in ("CH1", "CH1+CH2"):
-            raise ValueError("Для стабилизации нужен CH1")
+        if stab_settings is None:
+            apply_settings(capture, pi)
+            pending_settings = None
+        else:
+            pending_settings = {"capture": capture, "pi": pi}
+    elif cmd == "start_stab":
+        if stab_settings is not None:
+            raise ValueError("Unlock before starting PI again.")
 
-        target = float(request["setpoint_area"])
-        kp = float(request["kp"])
-        ki = float(request["ki"])
+        capture = capture_settings
+        pi = loaded_pi
+        if pending_settings is not None:
+            capture, pi = pending_settings["capture"], pending_settings["pi"]
 
-        if target <= 0 or not np.isfinite([target, kp, ki]).all():
-            raise ValueError("Уставка должна быть положительной, все числа — конечными")
+        if capture["channels"] == "CH2":
+            raise ValueError("PI requires CH1. Apply CH2-only settings with Load while unlocked.")
+        if pi is None or pi["setpoint_area"] <= 0:
+            raise ValueError("Load a positive setpoint before locking.")
 
-    elif cmd not in ("stop_stab", "status"):
-        raise ValueError("Неизвестная команда")
+        if pending_settings is not None:
+            apply_settings(capture, pi)
+            pending_settings = None
 
-    with stab_lock:
-        if cmd == "start_stab":
-            stab_settings = target, kp, ki
-            stab_run += 1
-        elif cmd == "stop_stab":
-            # Отключаем OUT2 под той же блокировкой, что и при записи команды ПИ.
-            check_rp(rp.rp_GenOutDisable(out_ch), "Выключение OUT2")
-            stab_settings = None
-            last_out2_v = None
+        stab_settings = pi["setpoint_area"], pi["kp"], pi["ki"]
+        stab_run += 1
+        pulse_state = "waiting"
+    elif cmd == "stop_stab":
+        check_rp(rp.rp_GenOutDisable(out_ch), "Выключение OUT2")
+        stab_settings = None
+        last_out2_v = None
+    elif cmd not in ("status", "shutdown_if_unlocked"):
+        raise ValueError("Unknown command.")
 
-        return {
-            "ok": True,
-            "stab_enabled": stab_settings is not None,
-            "out2_v": last_out2_v,
-        }
+    return {
+        "ok": True,
+        "stab_enabled": stab_settings is not None,
+        "shutdown": cmd == "shutdown_if_unlocked" and stab_settings is None,
+        "pid": os.getpid(),
+        "out2_v": last_out2_v,
+        "capture_phase": capture_phase,
+        "pulse_state": pulse_state,
+        "capture": capture_settings,
+        "pi": loaded_pi,
+        "pending": pending_settings,
+        "profile_revision": profile_revision,
+        "capture_revision": capture_revision,
+        "stream_id": STREAM_ID,
+        "pc_ip": args.pc_ip,
+    }
+
+
+class ShutdownRequested(Exception):
+    pass
+
+
+def process_requests():
+    # Только поток захвата обращается к АЦП и генератору.
+    while True:
+        try:
+            request, result = requests.get_nowait()
+        except queue.Empty:
+            return
+
+        if not result.set_running_or_notify_cancel():
+            continue
+        try:
+            reply = control_command(request)
+        except (ValueError, KeyError, TypeError, OverflowError, OSError, RuntimeError) as exc:
+            result.set_result({"ok": False, "error": str(exc)})
+            if isinstance(exc, AcquisitionError):
+                raise
+        else:
+            result.set_result(reply)
+            if reply["shutdown"]:
+                raise ShutdownRequested
 
 
 class ControlServer(socketserver.TCPServer):
@@ -236,7 +356,14 @@ class ControlHandler(socketserver.StreamRequestHandler):
             if len(line) > 4096 or not line.endswith(b"\n"):
                 raise ValueError("Ожидается одна строка JSON")
 
-            response = control_command(json.loads(line))
+            result = Future()
+            requests.put((json.loads(line), result))
+            try:
+                response = result.result(timeout=2)
+            except TimeoutError:
+                if result.cancel():
+                    raise RuntimeError("RP timed out before processing the command.")
+                raise RuntimeError("RP is still processing the command. Check status.")
         except (ValueError, KeyError, TypeError, OverflowError, OSError, RuntimeError) as exc:
             response = {"ok": False, "error": str(exc)}
 
@@ -248,24 +375,36 @@ class ControlHandler(socketserver.StreamRequestHandler):
 
 ### Acquisition
 
-def acquisition():
-    global last_out2_v
+def wait_for_capture(revision, ready):
+    while True:
+        process_requests()
+        if revision != capture_revision:
+            return False
+        if ready():
+            return True
+        time.sleep(0.0001)
 
-    channels = {
+
+def acquisition():
+    global last_out2_v, capture_phase, pulse_state
+
+    channel_map = {
         "CH1": (rp.RP_CH_1,),
         "CH2": (rp.RP_CH_2,),
         "CH1+CH2": (rp.RP_CH_1, rp.RP_CH_2),
-    }[args.channels]
-    adc_buffers = [rp.i16Buffer(N) for _ in channels]
-
+    }
+    adc_buffers = {channel: rp.i16Buffer(N) for channel in channel_map["CH1+CH2"]}
     integral = 0.0
-    out_cmd = 0.0
-    out_min, out_max = -1.0, 1.0  # пределы команды из прежнего скрипта
+    out_min, out_max = -1.0, 1.0
     active_run = -1
 
-
-
     while True:
+        capture_phase = "waiting_trigger"
+        process_requests()
+        settings = capture_settings
+        revision = capture_revision
+        channels = channel_map[settings["channels"]]
+
         check_rp(
             rp.rp_AcqSetTriggerSrc(rp.RP_TRIG_SRC_DISABLED),
             "Отключение триггера",
@@ -273,25 +412,34 @@ def acquisition():
         check_rp(rp.rp_AcqStart(), "Запуск захвата")
 
         # Заполняем буфер свежими отсчётами до включения триггера.
-        # 125 МГц — частота АЦП STEMlab 125-14.
-        time.sleep(N * args.dec / 125_000_000 + 0.001)
+        time.sleep(N * settings["dec"] / 125_000_000 + 0.001)
+        process_requests()
+        if revision != capture_revision:
+            continue
+        trig_cmd = TRIGGER_MAP[settings["trig_src"]]
         check_rp(rp.rp_AcqSetTriggerSrc(trig_cmd), "Включение триггера")
 
-        while True:
-            state = check_rp(rp.rp_AcqGetTriggerState(), "Состояние триггера")[1]
-            if state == rp.RP_TRIG_STATE_TRIGGERED:
-                break
-            time.sleep(0.0001)
+        if not wait_for_capture(
+            revision,
+            lambda: check_rp(rp.rp_AcqGetTriggerState(), "Состояние триггера")[1]
+            == rp.RP_TRIG_STATE_TRIGGERED,
+        ):
+            continue
+        capture_phase = "waiting_buffer"
+        if not wait_for_capture(
+            revision,
+            lambda: check_rp(rp.rp_AcqGetBufferFillState(), "Заполнение буфера")[1],
+        ):
+            continue
 
-        while not check_rp(rp.rp_AcqGetBufferFillState(), "Заполнение буфера")[1]:
-            time.sleep(0.0001)
-
+        capture_phase = "reading"
         check_rp(rp.rp_AcqStop(), "Остановка захвата")
         write_pos = check_rp(rp.rp_AcqGetWritePointer(), "Позиция записи")[1]
         start_pos = (write_pos + 1) % N
 
         samples = []
-        for channel, adc_buffer in zip(channels, adc_buffers):
+        for channel in channels:
+            adc_buffer = adc_buffers[channel]
             result = check_rp(
                 rp.rp_AcqGetDataRawWithCalib(
                     channel, start_pos, N, adc_buffer.cast()
@@ -309,63 +457,63 @@ def acquisition():
             samples.append(np.ctypeslib.as_array(ptr, shape=(N,)).copy())
 
         pulse2_area = np.nan
-
+        pulse_state = "no_ch1"
         if rp.RP_CH_1 in channels:
             ch1 = samples[channels.index(rp.RP_CH_1)]
-
-            # В анализаторе второй импульс искали в этом участке.
             pulse2 = find_second_front_window(ch1, threshold=82, min_distance=100)
+            if pulse2 is None:
+                pulse_state = "second_front_missing"
+            else:
+                pulse2_area = impulse_power(pulse2)
+                pulse_state = "valid" if np.isfinite(pulse2_area) and pulse2_area > 0 else "incomplete"
 
-            if pulse2 is not None:
-                try:
-                    pulse2_area = impulse_power(pulse2)
-                except IndexError:
-                    pass
+        if (
+            stab_settings is not None
+            and np.isfinite(pulse2_area)
+            and pulse2_area > 0
+        ):
+            target, kp, ki = stab_settings
 
-        with stab_lock:
-            if (
-                stab_settings is not None
-                and np.isfinite(pulse2_area)
-                and pulse2_area > 0
-            ):
-                target, kp, ki = stab_settings
+            if active_run != stab_run:
+                integral = 0.0
+                active_run = stab_run
 
-                if active_run != stab_run:
-                    integral = 0.0
-                    active_run = stab_run
+            error = target - pulse2_area
+            delta_i = ki * error
+            candidate = integral + delta_i
+            requested = kp * error + candidate
 
-                error = target - pulse2_area
-                delta_i = ki * error
-                candidate = integral + delta_i
-                requested = kp * error + candidate
+            if np.isfinite(requested):
+                out_cmd = float(np.clip(requested, out_min, out_max))
+                start_dac = last_out2_v is None
 
-                if np.isfinite(requested):
-                    out_cmd = float(np.clip(requested, out_min, out_max))
-                    start_dac = last_out2_v is None
+                if start_dac:
+                    check_rp(
+                        rp.rp_GenWaveform(out_ch, rp.RP_WAVEFORM_DC),
+                        "Режим DC на OUT2",
+                    )
+                    check_rp(rp.rp_GenAmp(out_ch, 0.0), "Амплитуда на OUT2")
 
-                    if start_dac:
-                        check_rp(
-                            rp.rp_GenWaveform(out_ch, rp.RP_WAVEFORM_DC),
-                            "Режим DC на OUT2",
-                        )
-                        check_rp(rp.rp_GenAmp(out_ch, 0.0), "Амплитуда на OUT2")
+                check_rp(rp.rp_GenOffset(out_ch, out_cmd), "Обновление OUT2")
 
-                    check_rp(rp.rp_GenOffset(out_ch, out_cmd), "Обновление OUT2")
+                if start_dac:
+                    check_rp(rp.rp_GenOutEnable(out_ch), "Включение OUT2")
+                    check_rp(rp.rp_GenTriggerOnly(out_ch), "Запуск OUT2")
+                
+                last_out2_v = out_cmd
 
-                    if start_dac:
-                        check_rp(rp.rp_GenOutEnable(out_ch), "Включение OUT2")
-                        check_rp(rp.rp_GenTriggerOnly(out_ch), "Запуск OUT2")
-                    
-                    last_out2_v = out_cmd
-
-                    if not (
-                        (requested > out_max and delta_i > 0)
-                        or (requested < out_min and delta_i < 0)
-                    ):
-                        integral = candidate
+                if not (
+                    (requested > out_max and delta_i > 0)
+                    or (requested < out_min and delta_i < 0)
+                ):
+                    integral = candidate
 
         if args.pc_ip:
-            frame = samples[0] if len(samples) == 1 else tuple(samples)
+            header = FRAME_HEADER.pack(
+                b"PSF1", STREAM_ID, revision, CHANNEL_MODES.index(settings["channels"]),
+                GAIN_MODES.index(settings["mode_ch1"]), GAIN_MODES.index(settings["mode_ch2"]),
+            )
+            frame = header + b"".join(channel.astype("<i2", copy=False).tobytes() for channel in samples)
 
             try:
                 buffer.put_nowait(frame)
@@ -381,40 +529,16 @@ def sender():
         try:
             with socket.create_connection((args.pc_ip, 5000), timeout=1.0) as sock:
                 while True:
-                    frame = buffer.get()
-
-                    if args.channels == "CH1+CH2":
-                        ch1, ch2 = frame
-                        packet = np.concatenate((ch1, ch2))
-                    else:  # CH1 или CH2
-                        packet = frame
-
-                    sock.sendall(packet.astype("<i2", copy=False).tobytes())
+                    sock.sendall(buffer.get())
         except OSError:
             time.sleep(1.0)
 
 
 
-rp.rp_Init()
-
-rp.rp_AcqReset()
-
-gain1 = MODE_MAP[args.mode_ch1]
-gain2 = MODE_MAP[args.mode_ch2]
-
-rp.rp_AcqSetGain(rp.RP_CH_1, gain1)
-rp.rp_AcqSetGain(rp.RP_CH_2, gain2)
-
-rp.rp_AcqSetDecimation(
-    DEC_MAP[args.dec]
-)
-rp.rp_AcqSetAveraging(True)
-
-# Set trigger level and delay
-rp.rp_AcqSetTriggerLevel(TRIGGER_LEVEL_CHANNEL[args.trig_src], args.trig_lvl)
-rp.rp_AcqSetTriggerDelay(args.trig_dly)
-
-
+capture_settings = read_capture_settings(vars(args))
+check_rp(rp.rp_Init(), "Инициализация RP")
+check_rp(rp.rp_AcqReset(), "Сброс захвата")
+configure_acquisition(capture_settings)
 
 out_ch = rp.RP_CH_2
 check_rp(rp.rp_GenOutDisable(out_ch), "Выключение OUT2 при запуске")
@@ -428,5 +552,8 @@ with ControlServer(("127.0.0.1", 5001), ControlHandler) as server:
 
     try:
         acquisition()
+    except ShutdownRequested:
+        check_rp(rp.rp_AcqStop(), "Остановка захвата при отключении ПК")
+        print("[RP] Disconnected while unlocked. Stopping.", flush=True)
     finally:
         server.shutdown()
