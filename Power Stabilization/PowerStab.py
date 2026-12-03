@@ -3,7 +3,6 @@
 import time
 import numpy as np
 import rp
-import ctypes
 import threading
 import queue
 import socket
@@ -19,8 +18,8 @@ from concurrent.futures import Future
 
 log_messages = deque(maxlen=256)
 
-PULSE_WINDOW = 100
-PULSE_MEASUREMENT = "window_mean_adc"
+PULSE_WINDOW = 16
+PULSE_MEASUREMENT = "window_mean_volts"
 
 
 def find_gradient_peaks(gradient, threshold, min_distance):
@@ -47,8 +46,8 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
-def measure_second_pulse(ch1, width=PULSE_WINDOW, threshold=82, min_distance=100):
-    x = np.asarray(ch1, dtype=np.int32)
+def measure_second_pulse(ch1, width=PULSE_WINDOW, threshold=0.01, min_distance=100):
+    x = np.asarray(ch1, dtype=np.float32)
     if width < 1 or x.size < max(3, 2 * width):
         return None, "incomplete"
 
@@ -60,11 +59,11 @@ def measure_second_pulse(ch1, width=PULSE_WINDOW, threshold=82, min_distance=100
     if marker - width < 0 or marker + width > x.size:
         return None, "incomplete"
 
-    before = x[marker - width:marker].sum(dtype=np.int64)
-    after = x[marker:marker + width].sum(dtype=np.int64)
+    before = x[marker - width:marker].sum(dtype=np.float64)
+    after = x[marker:marker + width].sum(dtype=np.float64)
     level = float(after - before) / width
-    if level <= 0:
-        return None, "nonpositive"
+    if not np.isfinite(level):
+        return None, "invalid"
     return level, "valid"
 
 
@@ -103,6 +102,8 @@ buffer = queue.Queue(maxsize=1)
 requests = queue.Queue()
 # Заголовок сообщает режим именно этого кадра, даже если на TCP ещё есть старые кадры.
 FRAME_HEADER = struct.Struct("!4sQIBBB")
+FRAME_MAGIC = b"PSV1"
+FRAME_DTYPE = np.dtype("<f4")
 STREAM_ID = time.time_ns()
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
 GAIN_MODES = ("LV", "HV")
@@ -203,8 +204,8 @@ def read_capture_settings(settings):
 def read_pi_settings(settings):
     target = float(settings["setpoint_area"])
     kp, ki = float(settings["kp"]), float(settings["ki"])
-    if target <= 0 or not np.isfinite([target, kp, ki]).all():
-        raise ValueError("Use a positive setpoint and finite Kp and Ki.")
+    if target == 0 or not np.isfinite([target, kp, ki]).all():
+        raise ValueError("Use a finite nonzero setpoint in volts and finite Kp and Ki.")
     return {"setpoint_area": target, "kp": kp, "ki": ki}
 
 
@@ -264,7 +265,7 @@ def control_command(request):
         if stab_settings is not None:
             raise ValueError("Unlock before starting PI again.")
         if request.get("pulse_measurement") != PULSE_MEASUREMENT:
-            raise ValueError("Update the PC interface for the new ADC-count setpoint.")
+            raise ValueError("Use the paired PC interface with the setpoint in volts.")
 
         pi = read_pi_settings(request["pi"])
         capture = pending_settings["capture"] if pending_settings is not None else capture_settings
@@ -280,7 +281,7 @@ def control_command(request):
         stab_run += 1
         pulse_state = "waiting"
         log_message(
-            f"[PI] Lock armed. Power={pi['setpoint_area']:g}, "
+            f"[PI] Lock armed. Power={pi['setpoint_area']:g} V, "
             f"Ki={pi['ki']:g}, Kp={pi['kp']:g}."
         )
     elif cmd == "stop_stab":
@@ -399,7 +400,9 @@ def acquisition():
         "CH2": (rp.RP_CH_2,),
         "CH1+CH2": (rp.RP_CH_1, rp.RP_CH_2),
     }
-    adc_buffers = {channel: rp.i16Buffer(N) for channel in channel_map["CH1+CH2"]}
+    adc_buffers = {
+        channel: np.empty(N, dtype=np.float32) for channel in channel_map["CH1+CH2"]
+    }
     integral = 0.0
     out_min, out_max = 0.0, 1.0
     active_run = -1
@@ -447,21 +450,11 @@ def acquisition():
         samples = []
         for channel in channels:
             adc_buffer = adc_buffers[channel]
-            result = check_rp(
-                rp.rp_AcqGetDataRawWithCalib(
-                    channel, start_pos, N, adc_buffer.cast()
-                ),
+            check_rp(
+                rp.rp_AcqGetDataVNP(channel, start_pos, adc_buffer),
                 f"Чтение канала {channel + 1}",
             )
-
-            if result[1] != N:
-                raise RuntimeError(f"Прочитано {result[1]} отсчётов вместо {N}")
-
-            ptr = ctypes.cast(
-                int(adc_buffer.cast()),
-                ctypes.POINTER(ctypes.c_int16),
-            )
-            samples.append(np.ctypeslib.as_array(ptr, shape=(N,)).copy())
+            samples.append(adc_buffer)
 
         pulse_level = None
         pulse_state = "no_ch1"
@@ -518,10 +511,12 @@ def acquisition():
 
         if args.pc_ip:
             header = FRAME_HEADER.pack(
-                b"PSF1", STREAM_ID, revision, CHANNEL_MODES.index(settings["channels"]),
+                FRAME_MAGIC, STREAM_ID, revision, CHANNEL_MODES.index(settings["channels"]),
                 GAIN_MODES.index(settings["mode_ch1"]), GAIN_MODES.index(settings["mode_ch2"]),
             )
-            frame = header + b"".join(channel.astype("<i2", copy=False).tobytes() for channel in samples)
+            frame = header + b"".join(
+                channel.astype(FRAME_DTYPE, copy=False).tobytes() for channel in samples
+            )
 
             try:
                 buffer.put_nowait(frame)

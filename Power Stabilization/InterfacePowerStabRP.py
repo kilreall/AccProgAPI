@@ -39,8 +39,8 @@ from PyQt5.QtWidgets import (
 )
 
 
-PULSE_WINDOW = 100
-PULSE_MEASUREMENT = "window_mean_adc"
+PULSE_WINDOW = 16
+PULSE_MEASUREMENT = "window_mean_volts"
 
 
 def find_gradient_peaks(gradient, threshold, min_distance):
@@ -67,8 +67,8 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
-def measure_second_pulse(ch1, width=PULSE_WINDOW, threshold=82, min_distance=100):
-    x = np.asarray(ch1, dtype=np.int32)
+def measure_second_pulse(ch1, width=PULSE_WINDOW, threshold=0.01, min_distance=100):
+    x = np.asarray(ch1, dtype=np.float32)
     if width < 1 or x.size < max(3, 2 * width):
         return None, "incomplete"
 
@@ -80,11 +80,11 @@ def measure_second_pulse(ch1, width=PULSE_WINDOW, threshold=82, min_distance=100
     if marker - width < 0 or marker + width > x.size:
         return None, "incomplete"
 
-    before = x[marker - width:marker].sum(dtype=np.int64)
-    after = x[marker:marker + width].sum(dtype=np.int64)
+    before = x[marker - width:marker].sum(dtype=np.float64)
+    after = x[marker:marker + width].sum(dtype=np.float64)
     level = float(after - before) / width
-    if level <= 0:
-        return None, "nonpositive"
+    if not np.isfinite(level):
+        return None, "invalid"
     return level, "valid"
 
 
@@ -93,6 +93,8 @@ pg.setConfigOption("foreground", "k")
 
 N = 16384
 FRAME_HEADER = struct.Struct("!4sQIBBB")
+FRAME_MAGIC = b"PSV1"
+FRAME_DTYPE = np.dtype("<f4")
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
 GAIN_MODES = ("LV", "HV")
 SCALE_V = {"HV": 20.0, "LV": 1.0}
@@ -582,36 +584,32 @@ class TriggerWorker(QRunnable):
             while self._is_running and len(buffer) >= FRAME_HEADER.size:
                 magic, stream_id, revision, channel_code, gain1, gain2 = FRAME_HEADER.unpack_from(buffer)
                 if (
-                    magic != b"PSF1" or channel_code >= len(CHANNEL_MODES)
+                    magic != FRAME_MAGIC or channel_code >= len(CHANNEL_MODES)
                     or gain1 >= len(GAIN_MODES) or gain2 >= len(GAIN_MODES)
                 ):
                     self._is_running = False
-                    message = RP_VERSION_ERROR if magic != b"PSF1" else "RP sent an invalid frame header."
+                    message = RP_VERSION_ERROR if magic != FRAME_MAGIC else "RP sent an invalid frame header."
                     self.signals.protocol_error.emit(message)
                     return
 
                 channels = CHANNEL_MODES[channel_code]
                 mode_ch1, mode_ch2 = GAIN_MODES[gain1], GAIN_MODES[gain2]
                 dual_channel = channels == "CH1+CH2"
-                frame_end = FRAME_HEADER.size + 2 * N * (2 if dual_channel else 1)
+                frame_end = FRAME_HEADER.size + FRAME_DTYPE.itemsize * N * (2 if dual_channel else 1)
                 if len(buffer) < frame_end:
                     break
 
                 frame = buffer[FRAME_HEADER.size:frame_end]
                 del buffer[:frame_end]
-                packet = np.frombuffer(frame, dtype="<i2")
+                packet = np.frombuffer(frame, dtype=FRAME_DTYPE)
                 stream = (stream_id, revision, channels, mode_ch1, mode_ch2)
-                self.record_packet(frame, stream)
+                self.record_packet(packet, stream)
                 level, _ = measure_second_pulse(packet[:N]) if channels != "CH2" else (None, "no_ch1")
 
                 if dual_channel:
-                    ch1 = packet[:N].astype(np.float32) / 8191 * SCALE_V[mode_ch1]
-                    ch2 = packet[N:].astype(np.float32) / 8191 * SCALE_V[mode_ch2]
-                    self.signals.data.emit((ch1, ch2), level, stream)
+                    self.signals.data.emit((packet[:N], packet[N:]), level, stream)
                 else:
-                    mode = mode_ch1 if channels == "CH1" else mode_ch2
-                    signal = packet.astype(np.float32) / 8191 * SCALE_V[mode]
-                    self.signals.data.emit(signal, level, stream)
+                    self.signals.data.emit(packet, level, stream)
 
     def cleanup(self):
         if self.conn is not None:
@@ -676,7 +674,7 @@ class TriggerWorker(QRunnable):
         if raw_file is not None:
             self.save_pool.submit(self.save_data, raw_file, settings, stream)
 
-    def record_packet(self, frame, stream):
+    def record_packet(self, packet, stream):
         with self.record_lock:
             if self.record_settings is None:
                 return
@@ -686,6 +684,18 @@ class TriggerWorker(QRunnable):
                 self._finish_recording()
                 self.record_settings = settings
             self.record_stream = stream
+
+            # Сохраняем прежний формат NPZ и шаги Q в эквивалентных кодах АЦП.
+            _, _, channels, mode_ch1, mode_ch2 = stream
+            if channels == "CH1+CH2":
+                modes = (mode_ch1, mode_ch2)
+            else:
+                modes = (mode_ch1 if channels == "CH1" else mode_ch2,)
+            scale = np.array([8191.0 / SCALE_V[mode] for mode in modes])[:, None]
+            codes = np.rint(packet.reshape(len(modes), N) * scale)
+            limits = np.iinfo(np.int16)
+            np.clip(codes, limits.min, limits.max, out=codes)
+            frame = codes.astype("<i2").tobytes()
 
             try:
                 if self.temp_file is None:
@@ -876,7 +886,7 @@ class MainWindow(QWidget):
         self.trig_dly = QSpinBox()
         self.trig_dly.setFixedSize(60, 25)
         self.trig_dly.setRange(-8192, 100000)
-        self.trig_dly.setValue(-6800)
+        self.trig_dly.setValue(0)
 
         self.connection_button = QPushButton("Connect")
         self.connection_button.clicked.connect(self.toggle_connection)
@@ -884,10 +894,11 @@ class MainWindow(QWidget):
         self.load_button.clicked.connect(self.load_settings)
 
         self.area_input = QDoubleSpinBox()
-        self.area_input.setDecimals(2)
-        self.area_input.setRange(0, 1e9)
+        self.area_input.setDecimals(6)
+        self.area_input.setRange(-1e9, 1e9)
+        self.area_input.setSingleStep(0.001)
         self.area_input.setFixedSize(116, 25)
-        self.area_input.setToolTip("Second-pulse level setpoint in ADC counts.")
+        self.area_input.setToolTip("Second-pulse level setpoint in volts.")
 
         self.ki_input = QLineEdit("0")
         self.ki_input.setFixedSize(64, 25)
@@ -988,12 +999,12 @@ class MainWindow(QWidget):
         self.plot_widget_area = pg.PlotWidget()
         self.plot_widget_area.setFixedHeight(140)
         self.plot_widget_area.setLabel("bottom", "Frame")
-        self.plot_widget_area.setLabel("left", "ADC counts")
+        self.plot_widget_area.setLabel("left", "Level (mV)")
         self.plot_widget_area.showGrid(x=True, y=True, alpha=0.25)
         self.area_curve = self.plot_widget_area.plot(
             pen=pg.mkPen(color="b", width=1.5),
             symbol="o",
-            symbolSize=5,
+            symbolSize=8,
             symbolBrush="#124587",
             symbolPen=pg.mkPen(color="w", width=1),
         )
@@ -1097,7 +1108,7 @@ class MainWindow(QWidget):
         except ValueError:
             return None
 
-        if target <= 0 or not np.isfinite([target, kp, ki]).all():
+        if target == 0 or not np.isfinite([target, kp, ki]).all():
             return None
         return {"setpoint_area": target, "kp": kp, "ki": ki}
 
@@ -1203,8 +1214,8 @@ class MainWindow(QWidget):
                     lines.append("Second CH1 front not found in the capture.")
                 elif pulse_state == "incomplete":
                     lines.append("Second CH1 pulse or its baseline window is incomplete.")
-                elif pulse_state == "nonpositive":
-                    lines.append("Second CH1 pulse level is not above baseline.")
+                elif pulse_state == "invalid":
+                    lines.append("Second CH1 pulse measurement is invalid.")
                 elif out is None and reply.get("capture_phase") == "waiting_buffer":
                     lines.append("Waiting for the ADC buffer to fill.")
                 elif out is None and pulse_state == "waiting" and reply.get("capture_phase") == "waiting_trigger":
@@ -1476,12 +1487,14 @@ class MainWindow(QWidget):
         self.pulse_area_history.append((frame, np.nan if area is None else area))
         frames, areas = np.asarray(self.pulse_area_history, dtype=float).T
 
-        self.area_curve.setData(frames, areas, connect="finite")
+        # История и уставка остаются в вольтах. Масштаб в мВ нужен только графику.
+        levels_mv = areas * 1000.0
+        self.area_curve.setData(frames, levels_mv, connect="finite")
 
-        valid = areas[np.isfinite(areas)]
+        valid = levels_mv[np.isfinite(levels_mv)]
         if valid.size:
             low, high = float(valid.min()), float(valid.max())
-            margin = max(0.5, 0.1 * (high - low))
+            margin = max(0.01, 0.1 * (high - low))
             self.plot_widget_area.setYRange(low - margin, high + margin, padding=0)
 
     @pyqtSlot(object, object, object)
@@ -1499,7 +1512,7 @@ class MainWindow(QWidget):
             self.last_frame_time = None
             self.plot_stream = stream
 
-        level_text = "—" if area is None else f"{area:.1f} ADC counts"
+        level_text = "—" if area is None else f"{area:.6f} V"
         self.pulse_area_label.setText(f"Pulse level: {level_text}")
 
         now = time.perf_counter()
