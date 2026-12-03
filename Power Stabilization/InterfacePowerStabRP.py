@@ -2,7 +2,6 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from tempfile import NamedTemporaryFile
-from scipy.signal import find_peaks
 import json
 import os
 import queue
@@ -40,67 +39,53 @@ from PyQt5.QtWidgets import (
 )
 
 
-def impulse_power(signal):
- 
-    delta_max = 400
-    peak = int(np.argmax(signal))
-    steps = np.abs(np.diff(signal))
-    left_edges = np.flatnonzero(steps[:peak] > delta_max)
-    right_edges = np.flatnonzero(steps[peak:] > delta_max)
-    if not left_edges.size or not right_edges.size:
-        return np.nan
+PULSE_WINDOW = 100
+PULSE_MEASUREMENT = "window_mean_adc"
 
-    left_edge = int(left_edges[-1])
-    if left_edge == peak - 1:
-        left_edge = peak  # Как в прежнем поиске скачка перед максимумом.
-    left = left_edge - 7
-    right = peak + int(right_edges[0]) + 7
 
-    # Требуем обе границы и отдельные точки фона, даже у края буфера.
-    if left < 0 or right >= signal.size or left + 5 >= right - 4:
-        return np.nan
+def find_gradient_peaks(gradient, threshold, min_distance):
+    slope = np.diff(gradient)
+    changes = np.flatnonzero(slope)
+    rising, falling = changes[:-1], changes[1:]
+    is_maximum = (slope[rising] > 0) & (slope[falling] < 0)
 
-    base = (signal[left] + signal[left+1] + signal[left+2] + signal[left+3] + signal[left+4] + signal[right-4] + signal[right-3] + signal[right-2] + signal[right-1] + signal[right])
-    m = 10
-    base = base/m
-    q = 5
-    useful_signal = signal[left+q:right+1-q] - base
-    full_energy = np.sum(useful_signal)
+    # Для плоской вершины берём середину с округлением вниз.
+    peaks = (rising[is_maximum] + 1 + falling[is_maximum]) // 2
+    peaks = peaks[gradient[peaks] >= threshold]
+    if peaks.size < 2:
+        return peaks
 
-    return full_energy
+    # Сначала оставляем самые высокие максимумы градиента.
+    order = np.argsort(gradient[peaks], kind="stable")[::-1]
+    left = np.searchsorted(peaks, peaks - min_distance, side="right")
+    right = np.searchsorted(peaks, peaks + min_distance, side="left")
+    keep = np.ones(peaks.size, dtype=bool)
+    for i in order:
+        if keep[i]:
+            keep[left[i]:i] = False
+            keep[i + 1:right[i]] = False
+    return peaks[keep]
 
-def find_second_front_window(ch1, threshold=82, min_distance=100):
+
+def measure_second_pulse(ch1, width=PULSE_WINDOW, threshold=82, min_distance=100):
     x = np.asarray(ch1, dtype=np.int32)
-    if x.size < 400:
-        return None
+    if width < 1 or x.size < max(3, 2 * width):
+        return None, "incomplete"
 
-    fronts, _ = find_peaks(
-        np.gradient(x),
-        height=threshold,
-        distance=min_distance,
-    )
+    fronts = find_gradient_peaks(np.gradient(x), threshold, min_distance)
     if fronts.size < 2:
-        return None
+        return None, "second_front_missing"
 
-    front = int(fronts[1])
-    # У границы кадра используем доступные точки. Границы импульса
-    # и наличие точек для подложки проверяются в impulse_power().
-    start = max(0, front - 200)
-    stop = min(x.size, front + 200)
-    return x[start:stop]
+    marker = int(fronts[1]) - 2
+    if marker - width < 0 or marker + width > x.size:
+        return None, "incomplete"
 
-
-def measure_pulse2_area(ch1):
-    pulse = find_second_front_window(ch1)
-    if pulse is None:
-        return None
-
-    try:
-        area = impulse_power(pulse)
-    except IndexError:
-        return None
-
-    return float(area) if np.isfinite(area) and area > 0 else None
+    before = x[marker - width:marker].sum(dtype=np.int64)
+    after = x[marker:marker + width].sum(dtype=np.int64)
+    level = float(after - before) / width
+    if level <= 0:
+        return None, "nonpositive"
+    return level, "valid"
 
 
 pg.setConfigOption("background", "w")
@@ -617,16 +602,16 @@ class TriggerWorker(QRunnable):
                 packet = np.frombuffer(frame, dtype="<i2")
                 stream = (stream_id, revision, channels, mode_ch1, mode_ch2)
                 self.record_packet(frame, stream)
-                area = measure_pulse2_area(packet[:N]) if channels != "CH2" else None
+                level, _ = measure_second_pulse(packet[:N]) if channels != "CH2" else (None, "no_ch1")
 
                 if dual_channel:
                     ch1 = packet[:N].astype(np.float32) / 8191 * SCALE_V[mode_ch1]
                     ch2 = packet[N:].astype(np.float32) / 8191 * SCALE_V[mode_ch2]
-                    self.signals.data.emit((ch1, ch2), area, stream)
+                    self.signals.data.emit((ch1, ch2), level, stream)
                 else:
                     mode = mode_ch1 if channels == "CH1" else mode_ch2
                     signal = packet.astype(np.float32) / 8191 * SCALE_V[mode]
-                    self.signals.data.emit(signal, area, stream)
+                    self.signals.data.emit(signal, level, stream)
 
     def cleanup(self):
         if self.conn is not None:
@@ -891,7 +876,7 @@ class MainWindow(QWidget):
         self.trig_dly = QSpinBox()
         self.trig_dly.setFixedSize(60, 25)
         self.trig_dly.setRange(-8192, 100000)
-        self.trig_dly.setValue(0)
+        self.trig_dly.setValue(-6800)
 
         self.connection_button = QPushButton("Connect")
         self.connection_button.clicked.connect(self.toggle_connection)
@@ -902,6 +887,7 @@ class MainWindow(QWidget):
         self.area_input.setDecimals(2)
         self.area_input.setRange(0, 1e9)
         self.area_input.setFixedSize(116, 25)
+        self.area_input.setToolTip("Second-pulse level setpoint in ADC counts.")
 
         self.ki_input = QLineEdit("0")
         self.ki_input.setFixedSize(64, 25)
@@ -917,7 +903,7 @@ class MainWindow(QWidget):
         self.ki_input.textChanged.connect(self.update_lock_button)
         self.kp_input.textChanged.connect(self.update_lock_button)
         self.stab_status = QLabel("PI control: disconnected")
-        self.pulse_area_label = QLabel("Pulse area: —")
+        self.pulse_area_label = QLabel("Pulse level: —")
         self.stab_status.setWordWrap(True)
 
         self.plot_widget_ch1 = pg.PlotWidget()
@@ -1002,14 +988,20 @@ class MainWindow(QWidget):
         self.plot_widget_area = pg.PlotWidget()
         self.plot_widget_area.setFixedHeight(140)
         self.plot_widget_area.setLabel("bottom", "Frame")
-        self.plot_widget_area.setLabel("left", "ADC counts × samples")
+        self.plot_widget_area.setLabel("left", "ADC counts")
         self.plot_widget_area.showGrid(x=True, y=True, alpha=0.25)
-        self.area_curve = self.plot_widget_area.plot(pen=pg.mkPen(color="b", width=1.5))
+        self.area_curve = self.plot_widget_area.plot(
+            pen=pg.mkPen(color="b", width=1.5),
+            symbol="o",
+            symbolSize=5,
+            symbolBrush="#124587",
+            symbolPen=pg.mkPen(color="w", width=1),
+        )
 
         self.clear_area_button = QPushButton("Clear")
         self.clear_area_button.clicked.connect(self.clear_area_plot)
         area_row = QHBoxLayout()
-        area_row.addWidget(QLabel("Second pulse area"))
+        area_row.addWidget(QLabel("Second pulse level"))
         area_row.addStretch()
         area_row.addWidget(self.clear_area_button)
 
@@ -1041,7 +1033,7 @@ class MainWindow(QWidget):
 
     def update_connection_button(self):
         if not self.wave_connected:
-            self.pulse_area_label.setText("Pulse area: —")
+            self.pulse_area_label.setText("Pulse level: —")
         active = self.trigger_worker is not None or self.stab_worker is not None
         if self.disconnect_pending:
             text = "Disconnecting…"
@@ -1093,7 +1085,9 @@ class MainWindow(QWidget):
     def start_stab(self):
         pi = self.read_pi_inputs()
         if pi is not None:
-            self.send_stab({"cmd": "start_stab", "pi": pi})
+            self.send_stab({
+                "cmd": "start_stab", "pi": pi, "pulse_measurement": PULSE_MEASUREMENT,
+            })
 
     def read_pi_inputs(self):
         target = self.area_input.value()
@@ -1181,6 +1175,7 @@ class MainWindow(QWidget):
             bool(reply.get("ok"))
             and reply.get("pi_on_lock") is True
             and reply.get("log_in_memory") is True
+            and reply.get("pulse_measurement") == PULSE_MEASUREMENT
         )
         if self.stab_ready:
             previous = self.current_profile or {}
@@ -1207,7 +1202,9 @@ class MainWindow(QWidget):
                 if pulse_state == "second_front_missing":
                     lines.append("Second CH1 front not found in the capture.")
                 elif pulse_state == "incomplete":
-                    lines.append("Second CH1 pulse or its baseline is incomplete.")
+                    lines.append("Second CH1 pulse or its baseline window is incomplete.")
+                elif pulse_state == "nonpositive":
+                    lines.append("Second CH1 pulse level is not above baseline.")
                 elif out is None and reply.get("capture_phase") == "waiting_buffer":
                     lines.append("Waiting for the ADC buffer to fill.")
                 elif out is None and pulse_state == "waiting" and reply.get("capture_phase") == "waiting_trigger":
@@ -1479,11 +1476,7 @@ class MainWindow(QWidget):
         self.pulse_area_history.append((frame, np.nan if area is None else area))
         frames, areas = np.asarray(self.pulse_area_history, dtype=float).T
 
-        # Значение кадра k показано горизонтальной ступенью от k до k + 1.
-        edges = np.append(frames, frames[-1] + 1)
-        step_x = np.repeat(edges, 2)[1:-1]
-        step_y = np.repeat(areas, 2)
-        self.area_curve.setData(step_x, step_y, connect="finite")
+        self.area_curve.setData(frames, areas, connect="finite")
 
         valid = areas[np.isfinite(areas)]
         if valid.size:
@@ -1506,8 +1499,8 @@ class MainWindow(QWidget):
             self.last_frame_time = None
             self.plot_stream = stream
 
-        area_text = "—" if area is None else f"{area:.1f} ADC counts × samples"
-        self.pulse_area_label.setText(f"Pulse area: {area_text}")
+        level_text = "—" if area is None else f"{area:.1f} ADC counts"
+        self.pulse_area_label.setText(f"Pulse level: {level_text}")
 
         now = time.perf_counter()
         if self.last_frame_time is not None:

@@ -19,34 +19,8 @@ from concurrent.futures import Future
 
 log_messages = deque(maxlen=256)
 
-def impulse_power(signal):
- 
-    delta_max = 400
-    peak = int(np.argmax(signal))
-    steps = np.abs(np.diff(signal))
-    left_edges = np.flatnonzero(steps[:peak] > delta_max)
-    right_edges = np.flatnonzero(steps[peak:] > delta_max)
-    if not left_edges.size or not right_edges.size:
-        return np.nan
-
-    left_edge = int(left_edges[-1])
-    if left_edge == peak - 1:
-        left_edge = peak  # Как в прежнем поиске скачка перед максимумом.
-    left = left_edge - 7
-    right = peak + int(right_edges[0]) + 7
-
-    # Требуем обе границы и отдельные точки фона, даже у края буфера.
-    if left < 0 or right >= signal.size or left + 5 >= right - 4:
-        return np.nan
-
-    base = (signal[left] + signal[left+1] + signal[left+2] + signal[left+3] + signal[left+4] + signal[right-4] + signal[right-3] + signal[right-2] + signal[right-1] + signal[right])
-    m = 10
-    base = base/m
-    q = 5
-    useful_signal = signal[left+q:right+1-q] - base
-    full_energy = np.sum(useful_signal)
-
-    return full_energy
+PULSE_WINDOW = 100
+PULSE_MEASUREMENT = "window_mean_adc"
 
 
 def find_gradient_peaks(gradient, threshold, min_distance):
@@ -62,7 +36,7 @@ def find_gradient_peaks(gradient, threshold, min_distance):
         return peaks
 
     # Сначала оставляем самые высокие максимумы градиента.
-    order = np.argsort(gradient[peaks])[::-1]
+    order = np.argsort(gradient[peaks], kind="stable")[::-1]
     left = np.searchsorted(peaks, peaks - min_distance, side="right")
     right = np.searchsorted(peaks, peaks + min_distance, side="left")
     keep = np.ones(peaks.size, dtype=bool)
@@ -73,21 +47,25 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
-def find_second_front_window(ch1, threshold=82, min_distance=100):
+def measure_second_pulse(ch1, width=PULSE_WINDOW, threshold=82, min_distance=100):
     x = np.asarray(ch1, dtype=np.int32)
-    if x.size < 400:
-        return None
+    if width < 1 or x.size < max(3, 2 * width):
+        return None, "incomplete"
 
     fronts = find_gradient_peaks(np.gradient(x), threshold, min_distance)
     if fronts.size < 2:
-        return None
+        return None, "second_front_missing"
 
-    front = int(fronts[1])
-    # У границы кадра используем доступные точки. Границы импульса
-    # и наличие точек для подложки проверяются в impulse_power().
-    start = max(0, front - 200)
-    stop = min(x.size, front + 200)
-    return x[start:stop]
+    marker = int(fronts[1]) - 2
+    if marker - width < 0 or marker + width > x.size:
+        return None, "incomplete"
+
+    before = x[marker - width:marker].sum(dtype=np.int64)
+    after = x[marker:marker + width].sum(dtype=np.int64)
+    level = float(after - before) / width
+    if level <= 0:
+        return None, "nonpositive"
+    return level, "valid"
 
 
 def log_message(message):
@@ -285,6 +263,8 @@ def control_command(request):
     elif cmd == "start_stab":
         if stab_settings is not None:
             raise ValueError("Unlock before starting PI again.")
+        if request.get("pulse_measurement") != PULSE_MEASUREMENT:
+            raise ValueError("Update the PC interface for the new ADC-count setpoint.")
 
         pi = read_pi_settings(request["pi"])
         capture = pending_settings["capture"] if pending_settings is not None else capture_settings
@@ -323,6 +303,7 @@ def control_command(request):
         "out2_v": last_out2_v,
         "capture_phase": capture_phase,
         "pulse_state": pulse_state,
+        "pulse_measurement": PULSE_MEASUREMENT,
         "capture": capture_settings,
         "pi": last_pi,
         "pi_on_lock": True,
@@ -420,9 +401,9 @@ def acquisition():
     }
     adc_buffers = {channel: rp.i16Buffer(N) for channel in channel_map["CH1+CH2"]}
     integral = 0.0
-    last_output_log = 0.0
     out_min, out_max = 0.0, 1.0
     active_run = -1
+    frame_number = 0
 
     while True:
         capture_phase = "waiting_trigger"
@@ -482,29 +463,21 @@ def acquisition():
             )
             samples.append(np.ctypeslib.as_array(ptr, shape=(N,)).copy())
 
-        pulse2_area = np.nan
+        pulse_level = None
         pulse_state = "no_ch1"
         if rp.RP_CH_1 in channels:
             ch1 = samples[channels.index(rp.RP_CH_1)]
-            pulse2 = find_second_front_window(ch1, threshold=82, min_distance=100)
-            if pulse2 is None:
-                pulse_state = "second_front_missing"
-            else:
-                pulse2_area = impulse_power(pulse2)
-                pulse_state = "valid" if np.isfinite(pulse2_area) and pulse2_area > 0 else "incomplete"
+            pulse_level, pulse_state = measure_second_pulse(ch1)
 
-        if (
-            stab_settings is not None
-            and np.isfinite(pulse2_area)
-            and pulse2_area > 0
-        ):
+        output_updated = False
+        if stab_settings is not None and pulse_level is not None:
             target, kp, ki = stab_settings
 
             if active_run != stab_run:
                 integral = 0.0
                 active_run = stab_run
 
-            error = target - pulse2_area
+            error = target - pulse_level
             delta_i = ki * error
             candidate = integral + delta_i
             requested = kp * error + candidate
@@ -527,16 +500,21 @@ def acquisition():
                     check_rp(rp.rp_GenTriggerOnly(out_ch), "Запуск OUT2")
                 
                 last_out2_v = out_cmd
-                now = time.monotonic()
-                if start_dac or now - last_output_log >= 1.0:
-                    log_message(f"[PI] OUT2 command = {out_cmd:+.5f} V")
-                    last_output_log = now
+                output_updated = True
 
                 if not (
                     (requested > out_max and delta_i > 0)
                     or (requested < out_min and delta_i < 0)
                 ):
                     integral = candidate
+
+        if stab_settings is not None:
+            if last_out2_v is None:
+                log_message(f"[PI] Frame {frame_number}: OUT2 disabled.")
+            else:
+                state = "command" if output_updated else "held"
+                log_message(f"[PI] Frame {frame_number}: OUT2 {state} = {last_out2_v:+.5f} V")
+        frame_number += 1
 
         if args.pc_ip:
             header = FRAME_HEADER.pack(
