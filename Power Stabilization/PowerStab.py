@@ -20,7 +20,7 @@ log_messages = deque(maxlen=256)
 
 PULSE_WINDOW = 17
 PULSE_MEASUREMENT = f"window_mean_volts_w{PULSE_WINDOW}"
-OUT2_BASE_V = 0.5
+DEFAULT_OUT2_BASE_V = 0.5
 last_out2_v = None  # None означает, что OUT2 выключен
 
 
@@ -126,6 +126,7 @@ parser.add_argument("--dec", type=int)
 parser.add_argument("--mode-ch1", default="HV")   # ⬅ раздельно
 parser.add_argument("--mode-ch2", default="HV")
 parser.add_argument("--channels")
+parser.add_argument("--out2-base-v", type=float, default=DEFAULT_OUT2_BASE_V)
 
 
 args = parser.parse_args()
@@ -222,6 +223,13 @@ def read_pi_settings(settings):
     return {"setpoint_area": target, "kp": kp, "ki": ki}
 
 
+def read_out2_base(value):
+    base_v = float(value)
+    if not 0.0 <= base_v <= 1.0:
+        raise ValueError("OUT2 base must be between 0 and 1 V.")
+    return base_v
+
+
 def configure_acquisition(settings):
     check_rp(rp.rp_AcqSetGain(rp.RP_CH_1, MODE_MAP[settings["mode_ch1"]]), "Усиление CH1")
     check_rp(rp.rp_AcqSetGain(rp.RP_CH_2, MODE_MAP[settings["mode_ch2"]]), "Усиление CH2")
@@ -236,23 +244,37 @@ class AcquisitionError(RuntimeError):
     pass
 
 
-def apply_capture_settings(capture):
+def apply_settings(capture, base_v):
     global capture_settings, capture_revision, profile_revision, pulse_state
+    global out2_base_v, last_out2_v
 
-    if capture != capture_settings:
+    capture_changed = capture != capture_settings
+    base_changed = base_v != out2_base_v
+    if capture_changed:
         capture_revision += 1
         check_rp(rp.rp_AcqStop(), "Остановка захвата для настройки")
-        try:
+    try:
+        if capture_changed:
             configure_acquisition(capture)
-        except RuntimeError as exc:
-            try:
+        if base_changed:
+            check_rp(rp.rp_GenOffset(out_ch, base_v), "Установка рабочей точки OUT2")
+    except RuntimeError as exc:
+        try:
+            if capture_changed:
                 configure_acquisition(capture_settings)
-            except RuntimeError as rollback_error:
-                raise AcquisitionError("Unable to restore previous capture settings") from rollback_error
-            log_message(f"[RP] Capture settings rejected: {exc}")
-            raise RuntimeError("Capture settings rejected. Previous settings restored.") from exc
+            if base_changed:
+                check_rp(rp.rp_GenOffset(out_ch, out2_base_v), "Восстановление рабочей точки OUT2")
+        except RuntimeError as rollback_error:
+            raise AcquisitionError("Unable to restore previous settings") from rollback_error
+        log_message(f"[RP] Settings rejected: {exc}")
+        raise RuntimeError("Settings rejected. Previous settings restored.") from exc
+
+    if capture_changed:
         capture_settings = capture
         pulse_state = "waiting"
+    if base_changed:
+        out2_base_v = base_v
+        last_out2_v = base_v
 
     profile_revision += 1
 
@@ -266,14 +288,15 @@ def control_command(request):
     cmd = request.get("cmd")
     if cmd == "load_settings":
         capture = read_capture_settings(request["capture"])
+        base_v = read_out2_base(request.get("out2_base_v", out2_base_v))
 
         if stab_settings is None:
-            apply_capture_settings(capture)
+            apply_settings(capture, base_v)
             pending_settings = None
-            log_message("[RP] Capture settings loaded.")
+            log_message(f"[RP] Settings loaded. OUT2 base = {out2_base_v:.5f} V.")
         else:
-            pending_settings = {"capture": capture}
-            log_message("[RP] Capture settings queued for the next Lock.")
+            pending_settings = {"capture": capture, "out2_base_v": base_v}
+            log_message("[RP] Settings queued for the next Lock.")
     elif cmd == "start_stab":
         if stab_settings is not None:
             raise ValueError("Unlock before starting PI again.")
@@ -286,7 +309,7 @@ def control_command(request):
         if capture["channels"] == "CH2":
             raise ValueError("PI requires CH1. Apply CH2-only settings with Load while unlocked.")
         if pending_settings is not None:
-            apply_capture_settings(capture)
+            apply_settings(capture, pending_settings["out2_base_v"])
             pending_settings = None
 
         stab_settings = pi["setpoint_area"], pi["kp"], pi["ki"]
@@ -298,9 +321,9 @@ def control_command(request):
             f"Ki={pi['ki']:g}, Kp={pi['kp']:g}."
         )
     elif cmd == "stop_stab":
-        check_rp(rp.rp_GenOffset(out_ch, OUT2_BASE_V), "Возврат OUT2 к рабочей точке")
+        check_rp(rp.rp_GenOffset(out_ch, out2_base_v), "Возврат OUT2 к рабочей точке")
         stab_settings = None
-        last_out2_v = OUT2_BASE_V
+        last_out2_v = out2_base_v
         log_message(f"[PI] Unlock. OUT2 = {last_out2_v:.5f} V.")
     elif cmd not in ("status", "shutdown_if_unlocked"):
         raise ValueError("Unknown command.")
@@ -319,6 +342,7 @@ def control_command(request):
         "shutdown": shutdown,
         "pid": os.getpid(),
         "out2_v": last_out2_v,
+        "out2_base_v": out2_base_v,
         "capture_phase": capture_phase,
         "pulse_state": pulse_state,
         "pulse_measurement": PULSE_MEASUREMENT,
@@ -420,7 +444,7 @@ def acquisition():
     adc_buffers = {
         channel: np.empty(N, dtype=np.float32) for channel in channel_map["CH1+CH2"]
     }
-    integral = 0.0
+    integral = out2_base_v
     out_min, out_max = 0.0, 1.0
     active_run = -1
     frame_number = 0
@@ -483,13 +507,14 @@ def acquisition():
             target, kp, ki = stab_settings
 
             if active_run != stab_run:
-                integral = 0.0
+                # Интегральный член содержит рабочую точку OUT2.
+                integral = out2_base_v
                 active_run = stab_run
 
             error = target - pulse_level
             delta_i = ki * error
             candidate = integral + delta_i
-            requested = OUT2_BASE_V + (kp * error + candidate)
+            requested = kp * error + candidate
 
             if np.isfinite(requested):
                 out2_v = float(np.clip(requested, out_min, out_max))
@@ -536,6 +561,7 @@ def sender():
 
 
 capture_settings = read_capture_settings(vars(args))
+out2_base_v = read_out2_base(args.out2_base_v)
 check_rp(rp.rp_Init(), "Инициализация RP")
 check_rp(rp.rp_AcqReset(), "Сброс захвата")
 configure_acquisition(capture_settings)
@@ -547,9 +573,9 @@ with ControlServer(("127.0.0.1", 5001), ControlHandler) as server:
     disable_out2()
     check_rp(rp.rp_GenWaveform(out_ch, rp.RP_WAVEFORM_DC), "Режим DC на OUT2")
     check_rp(rp.rp_GenAmp(out_ch, 0.0), "Начальная амплитуда OUT2")
-    check_rp(rp.rp_GenOffset(out_ch, OUT2_BASE_V), "Установка начального напряжения OUT2")
+    check_rp(rp.rp_GenOffset(out_ch, out2_base_v), "Установка начального напряжения OUT2")
     # При ошибке включения или запуска _release_rp попробует выключить OUT2.
-    last_out2_v = OUT2_BASE_V
+    last_out2_v = out2_base_v
     check_rp(rp.rp_GenOutEnable(out_ch), "Включение OUT2")
     check_rp(rp.rp_GenTriggerOnly(out_ch), "Запуск OUT2")
     log_message(f"[OUT2] Startup. OUT2 = {last_out2_v:.5f} V.")

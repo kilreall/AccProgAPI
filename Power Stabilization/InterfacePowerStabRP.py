@@ -509,6 +509,7 @@ class TriggerWorker(QRunnable):
     def __init__(
         self, rp_ip, pc_ip, dec, trig_src, trig_lvl, trig_dly,
         mode_ch1, mode_ch2, ch, remote_script="/root/PowerStab.py",
+        *, out2_base_v=0.5,
     ):
         super().__init__()
         self.rp_ip = rp_ip
@@ -521,6 +522,7 @@ class TriggerWorker(QRunnable):
         self.mode_ch2 = mode_ch2
         self.ch = ch
         self.remote_script = remote_script
+        self.out2_base_v = out2_base_v
         self.data_port = 5000
         self.ssh_user = "root"
         self.ssh_pass = "root"
@@ -547,6 +549,7 @@ class TriggerWorker(QRunnable):
             "--mode-ch1", self.mode_ch1,
             "--mode-ch2", self.mode_ch2,
             "--channels", self.ch,
+            "--out2-base-v", str(self.out2_base_v),
         ])
 
     def wait_connection(self):
@@ -886,7 +889,15 @@ class MainWindow(QWidget):
         self.trig_dly = QSpinBox()
         self.trig_dly.setFixedSize(60, 25)
         self.trig_dly.setRange(-8192, 100000)
-        self.trig_dly.setValue(-6800)
+        self.trig_dly.setValue(0)
+
+        self.out2_base_input = QDoubleSpinBox()
+        self.out2_base_input.setFixedSize(82, 25)
+        self.out2_base_input.setDecimals(5)
+        self.out2_base_input.setRange(0.0, 1.0)
+        self.out2_base_input.setSingleStep(0.001)
+        self.out2_base_input.setValue(0.5)
+        self.out2_base_input.setToolTip("OUT2 working point in volts, applied at startup or with Load.")
 
         self.connection_button = QPushButton("Connect")
         self.connection_button.clicked.connect(self.toggle_connection)
@@ -909,7 +920,7 @@ class MainWindow(QWidget):
         self.lock_button = QPushButton("Lock")
         self.lock_button.clicked.connect(self.toggle_lock)
         self.lock_button.setToolTip("Start PI using the current Power, Ki and Kp.")
-        self.load_button.setToolTip("Send the acquisition settings to Red Pitaya.")
+        self.load_button.setToolTip("Send the acquisition settings and OUT2 base to Red Pitaya.")
         self.area_input.valueChanged.connect(self.update_lock_button)
         self.ki_input.textChanged.connect(self.update_lock_button)
         self.kp_input.textChanged.connect(self.update_lock_button)
@@ -960,6 +971,7 @@ class MainWindow(QWidget):
             ("Channels:", self.ch_input),
             ("Trigger level:", self.trig_lvl),
             ("Trigger delay:", self.trig_dly),
+            ("OUT2 base (V):", self.out2_base_input),
         )
         for label, field in fields:
             left_layout.addWidget(QLabel(label))
@@ -1115,6 +1127,7 @@ class MainWindow(QWidget):
     def load_settings(self):
         self.send_stab({
             "cmd": "load_settings",
+            "out2_base_v": self.out2_base_input.value(),
             "capture": {
                 "channels": self.ch_input.currentText(),
                 "mode_ch1": self.mode_ch1_input.currentText(),
@@ -1135,6 +1148,7 @@ class MainWindow(QWidget):
         self.trig_input.setCurrentText(capture["trig_src"])
         self.trig_lvl.setValue(capture["trig_lvl"])
         self.trig_dly.setValue(capture["trig_dly"])
+        self.out2_base_input.setValue(reply["out2_base_v"])
         if reply.get("pc_ip"):
             self.IP_input.setText(reply["pc_ip"])
 
@@ -1187,6 +1201,7 @@ class MainWindow(QWidget):
             and reply.get("pi_on_lock") is True
             and reply.get("log_in_memory") is True
             and reply.get("pulse_measurement") == PULSE_MEASUREMENT
+            and "out2_base_v" in reply
         )
         if self.stab_ready:
             previous = self.current_profile or {}
@@ -1207,7 +1222,7 @@ class MainWindow(QWidget):
             state = "enabled" if self.stab_enabled else "disabled"
             if self.stab_enabled and out is None:
                 state = "armed"
-            lines = [f"PI: {state}", f"OUT2: {out_text}"]
+            lines = [f"PI: {state}", f"OUT2: {out_text}", f"OUT2 base: {reply['out2_base_v']:.5f} V"]
             if self.stab_enabled:
                 pulse_state = reply.get("pulse_state")
                 if pulse_state == "second_front_missing":
@@ -1227,7 +1242,7 @@ class MainWindow(QWidget):
                 if pending["capture"]["channels"] == "CH2":
                     lines.append("CH2 settings queued. Use Load while unlocked.")
                 else:
-                    lines.append("Capture settings queued for the next Lock.")
+                    lines.append("Settings queued for the next Lock.")
             if self.control_error:
                 lines.append(self.control_error)
             self.stab_status.setText("\n".join(lines))
@@ -1393,6 +1408,7 @@ class MainWindow(QWidget):
             mode_ch2=self.mode_ch2_input.currentText(),
             ch=self.ch_input.currentText(),
             remote_script=remote_script,
+            out2_base_v=self.out2_base_input.value(),
         )
         worker.signals.finished.connect(self._on_worker_finished)
         worker.signals.listening.connect(self.start_stab_worker)
