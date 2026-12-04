@@ -39,8 +39,8 @@ from PyQt5.QtWidgets import (
 )
 
 
-PULSE_WINDOW = 16
-PULSE_MEASUREMENT = "window_mean_volts"
+PULSE_WINDOW = 17
+PULSE_MEASUREMENT = f"window_mean_volts_w{PULSE_WINDOW}"
 
 
 def find_gradient_peaks(gradient, threshold, min_distance):
@@ -886,7 +886,7 @@ class MainWindow(QWidget):
         self.trig_dly = QSpinBox()
         self.trig_dly.setFixedSize(60, 25)
         self.trig_dly.setRange(-8192, 100000)
-        self.trig_dly.setValue(0)
+        self.trig_dly.setValue(-6800)
 
         self.connection_button = QPushButton("Connect")
         self.connection_button.clicked.connect(self.toggle_connection)

@@ -18,8 +18,10 @@ from concurrent.futures import Future
 
 log_messages = deque(maxlen=256)
 
-PULSE_WINDOW = 16
-PULSE_MEASUREMENT = "window_mean_volts"
+PULSE_WINDOW = 17
+PULSE_MEASUREMENT = f"window_mean_volts_w{PULSE_WINDOW}"
+OUT2_BASE_V = 0.5
+last_out2_v = None  # None означает, что OUT2 выключен
 
 
 def find_gradient_peaks(gradient, threshold, min_distance):
@@ -76,6 +78,12 @@ def log_message(message):
 
 
 def _release_rp():
+    if last_out2_v is not None:
+        try:
+            disable_out2()
+        except Exception as e:
+            print(f"[RP] OUT2 disable error: {e}")
+
     try:
         rp.rp_Release()
         print("[RP] rp_Release done")
@@ -131,7 +139,6 @@ capture_phase = "starting"
 pulse_state = "waiting"
 stab_settings = None  # None означает, что ПИ выключен
 stab_run = 0          # номер запуска, чтобы сбрасывать интегратор
-last_out2_v = None  # None означает, что OUT2 выключен
 
 TRIGGER_MAP = {
     "CHA_PE": rp.RP_TRIG_SRC_CHA_PE,
@@ -174,6 +181,12 @@ def check_rp(result, operation):
     if code != rp.RP_OK:
         raise RuntimeError(f"{operation}: {rp.rp_GetError(code)} (код {code})")
     return result
+
+
+def disable_out2():
+    global last_out2_v
+    check_rp(rp.rp_GenOutDisable(out_ch), "Выключение OUT2")
+    last_out2_v = None
 
 
 ### Commands controller
@@ -265,7 +278,7 @@ def control_command(request):
         if stab_settings is not None:
             raise ValueError("Unlock before starting PI again.")
         if request.get("pulse_measurement") != PULSE_MEASUREMENT:
-            raise ValueError("Use the paired PC interface with the setpoint in volts.")
+            raise ValueError(f"Use the paired PC interface with W={PULSE_WINDOW} and the setpoint in volts.")
 
         pi = read_pi_settings(request["pi"])
         capture = pending_settings["capture"] if pending_settings is not None else capture_settings
@@ -285,16 +298,20 @@ def control_command(request):
             f"Ki={pi['ki']:g}, Kp={pi['kp']:g}."
         )
     elif cmd == "stop_stab":
-        check_rp(rp.rp_GenOutDisable(out_ch), "Выключение OUT2")
+        check_rp(rp.rp_GenOffset(out_ch, OUT2_BASE_V), "Возврат OUT2 к рабочей точке")
         stab_settings = None
-        last_out2_v = None
-        log_message("[PI] Unlock. OUT2 disabled.")
+        last_out2_v = OUT2_BASE_V
+        log_message(f"[PI] Unlock. OUT2 = {last_out2_v:.5f} V.")
     elif cmd not in ("status", "shutdown_if_unlocked"):
         raise ValueError("Unknown command.")
 
     shutdown = cmd == "shutdown_if_unlocked" and stab_settings is None
-    if shutdown:
-        log_message("[RP] Disconnected while unlocked. Stopping.")
+    if cmd == "shutdown_if_unlocked":
+        if shutdown:
+            disable_out2()
+            log_message("[RP] Disconnected while unlocked. OUT2 disabled. Stopping.")
+        else:
+            log_message("[RP] Disconnected while locked. PI and OUT2 stay active.")
 
     response = {
         "ok": True,
@@ -462,7 +479,6 @@ def acquisition():
             ch1 = samples[channels.index(rp.RP_CH_1)]
             pulse_level, pulse_state = measure_second_pulse(ch1)
 
-        output_updated = False
         if stab_settings is not None and pulse_level is not None:
             target, kp, ki = stab_settings
 
@@ -473,27 +489,13 @@ def acquisition():
             error = target - pulse_level
             delta_i = ki * error
             candidate = integral + delta_i
-            requested = kp * error + candidate
+            requested = OUT2_BASE_V + (kp * error + candidate)
 
             if np.isfinite(requested):
-                out_cmd = float(np.clip(requested, out_min, out_max))
-                start_dac = last_out2_v is None
-
-                if start_dac:
-                    check_rp(
-                        rp.rp_GenWaveform(out_ch, rp.RP_WAVEFORM_DC),
-                        "Режим DC на OUT2",
-                    )
-                    check_rp(rp.rp_GenAmp(out_ch, 0.0), "Амплитуда на OUT2")
-
-                check_rp(rp.rp_GenOffset(out_ch, out_cmd), "Обновление OUT2")
-
-                if start_dac:
-                    check_rp(rp.rp_GenOutEnable(out_ch), "Включение OUT2")
-                    check_rp(rp.rp_GenTriggerOnly(out_ch), "Запуск OUT2")
-                
-                last_out2_v = out_cmd
-                output_updated = True
+                out2_v = float(np.clip(requested, out_min, out_max))
+                # Для постоянного уровня меняем смещение при нулевой амплитуде.
+                check_rp(rp.rp_GenOffset(out_ch, out2_v), "Установка напряжения OUT2")
+                last_out2_v = out2_v
 
                 if not (
                     (requested > out_max and delta_i > 0)
@@ -501,12 +503,7 @@ def acquisition():
                 ):
                     integral = candidate
 
-        if stab_settings is not None:
-            if last_out2_v is None:
-                log_message(f"[PI] Frame {frame_number}: OUT2 disabled.")
-            else:
-                state = "command" if output_updated else "held"
-                log_message(f"[PI] Frame {frame_number}: OUT2 {state} = {last_out2_v:+.5f} V")
+        log_message(f"[OUT2] Frame {frame_number}: {last_out2_v:.5f} V")
         frame_number += 1
 
         if args.pc_ip:
@@ -544,10 +541,19 @@ check_rp(rp.rp_AcqReset(), "Сброс захвата")
 configure_acquisition(capture_settings)
 
 out_ch = rp.RP_CH_2
-check_rp(rp.rp_GenOutDisable(out_ch), "Выключение OUT2 при запуске")
 
 
 with ControlServer(("127.0.0.1", 5001), ControlHandler) as server:
+    disable_out2()
+    check_rp(rp.rp_GenWaveform(out_ch, rp.RP_WAVEFORM_DC), "Режим DC на OUT2")
+    check_rp(rp.rp_GenAmp(out_ch, 0.0), "Начальная амплитуда OUT2")
+    check_rp(rp.rp_GenOffset(out_ch, OUT2_BASE_V), "Установка начального напряжения OUT2")
+    # При ошибке включения или запуска _release_rp попробует выключить OUT2.
+    last_out2_v = OUT2_BASE_V
+    check_rp(rp.rp_GenOutEnable(out_ch), "Включение OUT2")
+    check_rp(rp.rp_GenTriggerOnly(out_ch), "Запуск OUT2")
+    log_message(f"[OUT2] Startup. OUT2 = {last_out2_v:.5f} V.")
+
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log_message("[RP] Acquisition ready. Control port 5001 is listening.")
 
