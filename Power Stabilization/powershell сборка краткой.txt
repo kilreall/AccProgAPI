@@ -1,0 +1,42 @@
+& {
+    $source = '.\interfacepowerlock.py';
+    $python = '.\.venv-win7\Scripts\python.exe';
+
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+        throw 'Open PowerShell in the folder containing interfacepowerlock.py.';
+    };
+
+    if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+        if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
+            throw 'Install 64-bit Python 3.8 with the Windows Python launcher.';
+        };
+
+        & py -3.8-64 -m venv .venv-win7;
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create .venv-win7.' };
+    };
+
+    & $python -c "import struct, sys; assert sys.version_info[:2] == (3, 8) and struct.calcsize('P') == 8, 'Expected 64-bit Python 3.8'; print(sys.version)";
+    if ($LASTEXITCODE -ne 0) { throw 'Use an environment created with 64-bit Python 3.8.' };
+
+    $packages = @(
+        'pyinstaller==6.11.1', 'pyinstaller-hooks-contrib==2024.11',
+        'paramiko==3.5.1', 'cryptography==42.0.8',
+        'bcrypt==4.0.1', 'PyNaCl==1.5.0', 'cffi==1.16.0',
+        'PyQt5==5.15.9', 'PyQt5-Qt5==5.15.2', 'PyQt5-sip==12.12.2'
+    );
+
+    & $python -m pip install '--only-binary=:all:' @packages;
+    if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' };
+
+    & $python -m pip check;
+    if ($LASTEXITCODE -ne 0) { throw 'Dependency check failed.' };
+
+    & $python -c "from cryptography.hazmat.bindings import _rust; from PyQt5 import QtWidgets; import paramiko; print('Imports OK')";
+    if ($LASTEXITCODE -ne 0) { throw 'Import check failed.' };
+
+    & $python -m PyInstaller --clean --onedir --windowed --name PowerLockGUI-Win7 $source;
+    if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed. See the output above.' };
+
+    $exe = Get-Item -LiteralPath '.\dist\PowerLockGUI-Win7\PowerLockGUI-Win7.exe' -ErrorAction Stop;
+    Write-Host ('Build complete. Copy this entire folder: ' + $exe.DirectoryName);
+};
