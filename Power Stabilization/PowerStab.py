@@ -18,8 +18,8 @@ from concurrent.futures import Future
 
 log_messages = deque(maxlen=256)
 
-PULSE_WINDOW = 17
-PULSE_MEASUREMENT = f"window_mean_volts_w{PULSE_WINDOW}"
+DEFAULT_PULSE_WINDOW = 17
+PULSE_MEASUREMENT = "window_mean_volts_configurable"
 DEFAULT_OUT2_BASE_V = 0.5
 last_out2_v = None  # None означает, что OUT2 выключен
 
@@ -48,7 +48,7 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
-def measure_second_pulse(ch1, width=PULSE_WINDOW, threshold=0.01, min_distance=100):
+def measure_second_pulse(ch1, width=DEFAULT_PULSE_WINDOW, threshold=0.01, min_distance=100):
     x = np.asarray(ch1, dtype=np.float32)
     if width < 1 or x.size < max(3, 2 * width):
         return None, "incomplete"
@@ -108,9 +108,9 @@ N = 16384
 
 buffer = queue.Queue(maxsize=1)
 requests = queue.Queue()
-# Заголовок сообщает режим именно этого кадра, даже если на TCP ещё есть старые кадры.
-FRAME_HEADER = struct.Struct("!4sQIBBB")
-FRAME_MAGIC = b"PSV1"
+# Заголовок содержит режим захвата и окно измерения именно этого кадра.
+FRAME_HEADER = struct.Struct("!4sQIBBBH")
+FRAME_MAGIC = b"PSV2"
 FRAME_DTYPE = np.dtype("<f4")
 STREAM_ID = time.time_ns()
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
@@ -126,6 +126,7 @@ parser.add_argument("--dec", type=int)
 parser.add_argument("--mode-ch1", default="HV")   # ⬅ раздельно
 parser.add_argument("--mode-ch2", default="HV")
 parser.add_argument("--channels")
+parser.add_argument("--pulse-window", type=int, default=DEFAULT_PULSE_WINDOW)
 parser.add_argument("--out2-base-v", type=float, default=DEFAULT_OUT2_BASE_V)
 
 
@@ -230,6 +231,12 @@ def read_out2_base(value):
     return base_v
 
 
+def read_pulse_window(value):
+    if type(value) is not int or not 1 <= value <= N // 2:
+        raise ValueError(f"Pulse window must be an integer from 1 to {N // 2} samples.")
+    return value
+
+
 def configure_acquisition(settings):
     check_rp(rp.rp_AcqSetGain(rp.RP_CH_1, MODE_MAP[settings["mode_ch1"]]), "Усиление CH1")
     check_rp(rp.rp_AcqSetGain(rp.RP_CH_2, MODE_MAP[settings["mode_ch2"]]), "Усиление CH2")
@@ -244,9 +251,9 @@ class AcquisitionError(RuntimeError):
     pass
 
 
-def apply_settings(capture, base_v):
+def apply_settings(capture, base_v, width):
     global capture_settings, capture_revision, profile_revision, pulse_state
-    global out2_base_v, last_out2_v
+    global out2_base_v, last_out2_v, pulse_window
 
     capture_changed = capture != capture_settings
     base_changed = base_v != out2_base_v
@@ -272,6 +279,9 @@ def apply_settings(capture, base_v):
     if capture_changed:
         capture_settings = capture
         pulse_state = "waiting"
+    if width != pulse_window:
+        pulse_window = width
+        pulse_state = "waiting"
     if base_changed:
         out2_base_v = base_v
         last_out2_v = base_v
@@ -289,19 +299,20 @@ def control_command(request):
     if cmd == "load_settings":
         capture = read_capture_settings(request["capture"])
         base_v = read_out2_base(request.get("out2_base_v", out2_base_v))
+        width = read_pulse_window(request.get("pulse_window", pulse_window))
 
         if stab_settings is None:
-            apply_settings(capture, base_v)
+            apply_settings(capture, base_v, width)
             pending_settings = None
-            log_message(f"[RP] Settings loaded. OUT2 base = {out2_base_v:.5f} V.")
+            log_message(f"[RP] Settings loaded. Pulse window = {pulse_window}. OUT2 base = {out2_base_v:.5f} V.")
         else:
-            pending_settings = {"capture": capture, "out2_base_v": base_v}
+            pending_settings = {"capture": capture, "out2_base_v": base_v, "pulse_window": width}
             log_message("[RP] Settings queued for the next Lock.")
     elif cmd == "start_stab":
         if stab_settings is not None:
             raise ValueError("Unlock before starting PI again.")
         if request.get("pulse_measurement") != PULSE_MEASUREMENT:
-            raise ValueError(f"Use the paired PC interface with W={PULSE_WINDOW} and the setpoint in volts.")
+            raise ValueError("Use the paired PC interface with a configurable pulse window.")
 
         pi = read_pi_settings(request["pi"])
         capture = pending_settings["capture"] if pending_settings is not None else capture_settings
@@ -309,7 +320,7 @@ def control_command(request):
         if capture["channels"] == "CH2":
             raise ValueError("PI requires CH1. Apply CH2-only settings with Load while unlocked.")
         if pending_settings is not None:
-            apply_settings(capture, pending_settings["out2_base_v"])
+            apply_settings(capture, pending_settings["out2_base_v"], pending_settings["pulse_window"])
             pending_settings = None
 
         stab_settings = pi["setpoint_area"], pi["kp"], pi["ki"]
@@ -343,6 +354,7 @@ def control_command(request):
         "pid": os.getpid(),
         "out2_v": last_out2_v,
         "out2_base_v": out2_base_v,
+        "pulse_window": pulse_window,
         "capture_phase": capture_phase,
         "pulse_state": pulse_state,
         "pulse_measurement": PULSE_MEASUREMENT,
@@ -499,9 +511,10 @@ def acquisition():
 
         pulse_level = None
         pulse_state = "no_ch1"
+        width = pulse_window
         if rp.RP_CH_1 in channels:
             ch1 = samples[channels.index(rp.RP_CH_1)]
-            pulse_level, pulse_state = measure_second_pulse(ch1)
+            pulse_level, pulse_state = measure_second_pulse(ch1, width=width)
 
         if stab_settings is not None and pulse_level is not None:
             target, kp, ki = stab_settings
@@ -534,7 +547,7 @@ def acquisition():
         if args.pc_ip:
             header = FRAME_HEADER.pack(
                 FRAME_MAGIC, STREAM_ID, revision, CHANNEL_MODES.index(settings["channels"]),
-                GAIN_MODES.index(settings["mode_ch1"]), GAIN_MODES.index(settings["mode_ch2"]),
+                GAIN_MODES.index(settings["mode_ch1"]), GAIN_MODES.index(settings["mode_ch2"]), width,
             )
             frame = header + b"".join(
                 channel.astype(FRAME_DTYPE, copy=False).tobytes() for channel in samples
@@ -562,6 +575,7 @@ def sender():
 
 capture_settings = read_capture_settings(vars(args))
 out2_base_v = read_out2_base(args.out2_base_v)
+pulse_window = read_pulse_window(args.pulse_window)
 check_rp(rp.rp_Init(), "Инициализация RP")
 check_rp(rp.rp_AcqReset(), "Сброс захвата")
 configure_acquisition(capture_settings)

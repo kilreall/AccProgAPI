@@ -39,8 +39,8 @@ from PyQt5.QtWidgets import (
 )
 
 
-PULSE_WINDOW = 17
-PULSE_MEASUREMENT = f"window_mean_volts_w{PULSE_WINDOW}"
+DEFAULT_PULSE_WINDOW = 17
+PULSE_MEASUREMENT = "window_mean_volts_configurable"
 
 
 def find_gradient_peaks(gradient, threshold, min_distance):
@@ -67,7 +67,7 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
-def measure_second_pulse(ch1, width=PULSE_WINDOW, threshold=0.01, min_distance=100):
+def measure_second_pulse(ch1, width=DEFAULT_PULSE_WINDOW, threshold=0.01, min_distance=100):
     x = np.asarray(ch1, dtype=np.float32)
     if width < 1 or x.size < max(3, 2 * width):
         return None, "incomplete"
@@ -92,13 +92,35 @@ pg.setConfigOption("background", "w")
 pg.setConfigOption("foreground", "k")
 
 N = 16384
-FRAME_HEADER = struct.Struct("!4sQIBBB")
-FRAME_MAGIC = b"PSV1"
+FRAME_HEADER = struct.Struct("!4sQIBBBH")
+FRAME_MAGIC = b"PSV2"
 FRAME_DTYPE = np.dtype("<f4")
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
 GAIN_MODES = ("LV", "HV")
 SCALE_V = {"HV": 20.0, "LV": 1.0}
 RP_VERSION_ERROR = "RP version mismatch. Stop the old process and run the paired PowerStab.py."
+
+
+def local_ipv4_for_rp(rp_ip):
+    destination = (rp_ip, 22)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        # Выбираем интерфейс по маршруту к RP, не отправляя UDP-данные.
+        probe.connect(destination)
+        try:
+            pc_ip = probe.getsockname()[0]
+        except OSError:
+            pc_ip = None
+    if pc_ip and pc_ip != "0.0.0.0":
+        return pc_ip
+
+    # Winsock иногда не возвращает адрес UDP-сокета до обмена данными.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1.0)
+        probe.connect(destination)
+        pc_ip = probe.getsockname()[0]
+    if pc_ip == "0.0.0.0":
+        raise OSError("Windows did not provide a local IPv4 address.")
+    return pc_ip
 
 
 def delta_encode(data):
@@ -509,7 +531,7 @@ class TriggerWorker(QRunnable):
     def __init__(
         self, rp_ip, pc_ip, dec, trig_src, trig_lvl, trig_dly,
         mode_ch1, mode_ch2, ch, remote_script="/root/PowerStab.py",
-        *, out2_base_v=0.5,
+        *, out2_base_v=0.5, pulse_window=DEFAULT_PULSE_WINDOW,
     ):
         super().__init__()
         self.rp_ip = rp_ip
@@ -523,6 +545,7 @@ class TriggerWorker(QRunnable):
         self.ch = ch
         self.remote_script = remote_script
         self.out2_base_v = out2_base_v
+        self.pulse_window = pulse_window
         self.data_port = 5000
         self.ssh_user = "root"
         self.ssh_pass = "root"
@@ -549,6 +572,7 @@ class TriggerWorker(QRunnable):
             "--mode-ch1", self.mode_ch1,
             "--mode-ch2", self.mode_ch2,
             "--channels", self.ch,
+            "--pulse-window", str(self.pulse_window),
             "--out2-base-v", str(self.out2_base_v),
         ])
 
@@ -585,10 +609,11 @@ class TriggerWorker(QRunnable):
 
             buffer.extend(data)
             while self._is_running and len(buffer) >= FRAME_HEADER.size:
-                magic, stream_id, revision, channel_code, gain1, gain2 = FRAME_HEADER.unpack_from(buffer)
+                magic, stream_id, revision, channel_code, gain1, gain2, width = FRAME_HEADER.unpack_from(buffer)
                 if (
                     magic != FRAME_MAGIC or channel_code >= len(CHANNEL_MODES)
                     or gain1 >= len(GAIN_MODES) or gain2 >= len(GAIN_MODES)
+                    or not 1 <= width <= N // 2
                 ):
                     self._is_running = False
                     message = RP_VERSION_ERROR if magic != FRAME_MAGIC else "RP sent an invalid frame header."
@@ -607,7 +632,7 @@ class TriggerWorker(QRunnable):
                 packet = np.frombuffer(frame, dtype=FRAME_DTYPE)
                 stream = (stream_id, revision, channels, mode_ch1, mode_ch2)
                 self.record_packet(packet, stream)
-                level, _ = measure_second_pulse(packet[:N]) if channels != "CH2" else (None, "no_ch1")
+                level, _ = measure_second_pulse(packet[:N], width=width) if channels != "CH2" else (None, "no_ch1")
 
                 if dual_channel:
                     self.signals.data.emit((packet[:N], packet[N:]), level, stream)
@@ -810,7 +835,6 @@ class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.ip = "192.168.54.228"
-        self.IP = "192.168.55.224"
         self.remote_dir = "/root"
 
         self.path = os.path.abspath("Power Stabilization RP")
@@ -835,6 +859,7 @@ class MainWindow(QWidget):
         self.control_error = ""
         self.connection_error = ""
         self.initUI()
+        self.report_pc_ip(self.ip_input.text().strip())
 
     def initUI(self):
         self.save_settings_button = QPushButton("Save Settings")
@@ -847,11 +872,6 @@ class MainWindow(QWidget):
         self.ip_input.setFixedSize(110, 25)
         self.ip_input.setPlaceholderText("192.168.54.228")
         self.ip_input.textChanged.connect(self.on_ip_changed)
-
-        self.IP_input = QLineEdit(self.IP)
-        self.IP_input.setFixedSize(110, 25)
-        self.IP_input.setPlaceholderText("192.168.55.224")
-        self.IP_input.textChanged.connect(self.on_IP_changed)
 
         self.dec_input = QComboBox()
         self.dec_input.setFixedSize(60, 25)
@@ -889,7 +909,13 @@ class MainWindow(QWidget):
         self.trig_dly = QSpinBox()
         self.trig_dly.setFixedSize(60, 25)
         self.trig_dly.setRange(-8192, 100000)
-        self.trig_dly.setValue(0)
+        self.trig_dly.setValue(-6800)
+
+        self.pulse_window_input = QSpinBox()
+        self.pulse_window_input.setFixedSize(60, 25)
+        self.pulse_window_input.setRange(1, N // 2)
+        self.pulse_window_input.setValue(DEFAULT_PULSE_WINDOW)
+        self.pulse_window_input.setToolTip("Number of samples on each side of the second-pulse marker.")
 
         self.out2_base_input = QDoubleSpinBox()
         self.out2_base_input.setFixedSize(82, 25)
@@ -920,7 +946,7 @@ class MainWindow(QWidget):
         self.lock_button = QPushButton("Lock")
         self.lock_button.clicked.connect(self.toggle_lock)
         self.lock_button.setToolTip("Start PI using the current Power, Ki and Kp.")
-        self.load_button.setToolTip("Send the acquisition settings and OUT2 base to Red Pitaya.")
+        self.load_button.setToolTip("Send the acquisition settings, pulse window and OUT2 base to Red Pitaya.")
         self.area_input.valueChanged.connect(self.update_lock_button)
         self.ki_input.textChanged.connect(self.update_lock_button)
         self.kp_input.textChanged.connect(self.update_lock_button)
@@ -963,7 +989,6 @@ class MainWindow(QWidget):
         left_layout = QVBoxLayout(left_widget)
         fields = (
             ("RP IP:", self.ip_input),
-            ("PC IP:", self.IP_input),
             ("Decimation:", self.dec_input),
             ("Trigger source:", self.trig_input),
             ("Mode CH1:", self.mode_ch1_input),
@@ -971,6 +996,7 @@ class MainWindow(QWidget):
             ("Channels:", self.ch_input),
             ("Trigger level:", self.trig_lvl),
             ("Trigger delay:", self.trig_dly),
+            ("Pulse window:", self.pulse_window_input),
             ("OUT2 base (V):", self.out2_base_input),
         )
         for label, field in fields:
@@ -1068,9 +1094,7 @@ class MainWindow(QWidget):
         self.connection_button.setText(text)
         self.connection_button.setEnabled(not self.disconnect_pending)
         self.save_checkbox.setEnabled(not self.disconnect_pending)
-        for field in (
-            self.ip_input, self.IP_input, self.script_name_input,
-        ):
+        for field in (self.ip_input, self.script_name_input):
             field.setEnabled(not active)
         self.update_lock_button()
 
@@ -1127,6 +1151,7 @@ class MainWindow(QWidget):
     def load_settings(self):
         self.send_stab({
             "cmd": "load_settings",
+            "pulse_window": self.pulse_window_input.value(),
             "out2_base_v": self.out2_base_input.value(),
             "capture": {
                 "channels": self.ch_input.currentText(),
@@ -1148,9 +1173,8 @@ class MainWindow(QWidget):
         self.trig_input.setCurrentText(capture["trig_src"])
         self.trig_lvl.setValue(capture["trig_lvl"])
         self.trig_dly.setValue(capture["trig_dly"])
+        self.pulse_window_input.setValue(reply["pulse_window"])
         self.out2_base_input.setValue(reply["out2_base_v"])
-        if reply.get("pc_ip"):
-            self.IP_input.setText(reply["pc_ip"])
 
     def send_stab(self, request):
         worker = self.stab_worker
@@ -1202,6 +1226,7 @@ class MainWindow(QWidget):
             and reply.get("log_in_memory") is True
             and reply.get("pulse_measurement") == PULSE_MEASUREMENT
             and "out2_base_v" in reply
+            and "pulse_window" in reply
         )
         if self.stab_ready:
             previous = self.current_profile or {}
@@ -1223,6 +1248,13 @@ class MainWindow(QWidget):
             if self.stab_enabled and out is None:
                 state = "armed"
             lines = [f"PI: {state}", f"OUT2: {out_text}", f"OUT2 base: {reply['out2_base_v']:.5f} V"]
+            worker = self.trigger_worker
+            if worker is not None and not self.wave_connected and "pc_ip" in reply:
+                rp_data_ip = reply["pc_ip"]
+                if not rp_data_ip:
+                    lines.append("RP was started without a data destination.")
+                elif rp_data_ip != worker.pc_ip:
+                    lines.append(f"RP data target: {rp_data_ip}. This PC: {worker.pc_ip}.")
             if self.stab_enabled:
                 pulse_state = reply.get("pulse_state")
                 if pulse_state == "second_front_missing":
@@ -1363,17 +1395,23 @@ class MainWindow(QWidget):
     def on_ip_changed(self, text):
         self.ip = text
 
-    def on_IP_changed(self, text):
-        self.IP = text
+    def report_pc_ip(self, rp_ip):
+        try:
+            pc_ip = local_ipv4_for_rp(rp_ip)
+        except (OSError, UnicodeError) as exc:
+            print(f"[Network] Cannot determine the PC IP for RP {rp_ip}: {exc}", file=sys.stderr, flush=True)
+            self.stab_status.setText("PC IP detection failed. Check RP IP and the network.")
+            return None
+
+        print(f"[Network] PC IP for RP {rp_ip}: {pc_ip}", flush=True)
+        return pc_ip
 
     def start_trigger_worker(self):
         if self.trigger_worker is not None or self.stab_worker is not None:
             return
-        if not self.ip_input.text().strip():
+        rp_ip = self.ip_input.text().strip()
+        if not rp_ip:
             QMessageBox.warning(self, "RP IP", "Enter the Red Pitaya address.")
-            return
-        if not self.IP_input.text().strip():
-            QMessageBox.warning(self, "PC IP", "Enter the PC address for the data stream.")
             return
 
         script_name = self.script_name_input.text().strip()
@@ -1382,6 +1420,10 @@ class MainWindow(QWidget):
             or script_name in (".", "..")
         ):
             QMessageBox.warning(self, "Script", "Enter the script filename on Red Pitaya.")
+            return
+
+        pc_ip = self.report_pc_ip(rp_ip)
+        if pc_ip is None:
             return
 
         self.current_profile = None
@@ -1394,12 +1436,12 @@ class MainWindow(QWidget):
         self.last_frame_time = None
         self.wave_connected = False
         self.disconnect_pending = False
-        self._launch_trigger_worker(f"{self.remote_dir}/{script_name}")
+        self._launch_trigger_worker(f"{self.remote_dir}/{script_name}", rp_ip, pc_ip)
 
-    def _launch_trigger_worker(self, remote_script):
+    def _launch_trigger_worker(self, remote_script, rp_ip, pc_ip):
         worker = TriggerWorker(
-            rp_ip=self.ip_input.text().strip(),
-            pc_ip=self.IP_input.text().strip(),
+            rp_ip=rp_ip,
+            pc_ip=pc_ip,
             dec=int(self.dec_input.currentText()),
             trig_src=self.trig_input.currentText(),
             trig_lvl=self.trig_lvl.value(),
@@ -1409,6 +1451,7 @@ class MainWindow(QWidget):
             ch=self.ch_input.currentText(),
             remote_script=remote_script,
             out2_base_v=self.out2_base_input.value(),
+            pulse_window=self.pulse_window_input.value(),
         )
         worker.signals.finished.connect(self._on_worker_finished)
         worker.signals.listening.connect(self.start_stab_worker)
