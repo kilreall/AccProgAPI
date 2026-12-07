@@ -18,13 +18,14 @@ from concurrent.futures import Future
 
 log_messages = deque(maxlen=256)
 
-PULSE_MEASUREMENT = "dynamic_area_normalized_v1"
+PULSE_MEASUREMENT = "baseline_area_normalized_v1"
 NORMALIZATION_TARGET = 0.140
 PULSE_EDGE_THRESHOLD = 0.01
 MIN_PULSE_THRESHOLD = 0.000001
 MAX_PULSE_THRESHOLD = 100.0
 PULSE_FRONT_DISTANCE = 100
-PULSE_MARGIN = 3
+BASELINE_OFFSET = 5
+BASELINE_SAMPLES = 20
 DEFAULT_OUT2_BASE_V = 0.5
 last_out2_v = None  # None означает, что OUT2 выключен
 
@@ -53,6 +54,12 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
+def baseline_runs(samples, baseline, tolerance):
+    near = np.abs(samples.astype(np.float64, copy=False) - baseline) <= tolerance
+    # Начала серий из трёх соседних отсчётов на уровне подложки.
+    return np.flatnonzero(near[:-2] & near[1:-1] & near[2:])
+
+
 def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD):
     x = np.asarray(ch1, dtype=np.float32)
     if x.size < 3 or not np.isfinite(x).all():
@@ -64,23 +71,39 @@ def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD):
         return None, "second_front_missing"
 
     front = int(fronts[1])
-    falls = find_gradient_peaks(-gradient, threshold, 1)
-    # Спад второго импульса должен находиться перед следующим фронтом.
     limit = int(fronts[2]) if fronts.size > 2 else x.size
-    falls = falls[(front < falls) & (falls < limit)]
-    if not falls.size:
+    falls = find_gradient_peaks(-gradient, threshold, 1)
+    second_falls = falls[(front < falls) & (falls < limit)]
+    if not second_falls.size:
         return None, "second_fall_missing"
 
-    # Для прямоугольного импульса градиент отмечает пару отсчётов
-    # вокруг ступеньки. +1 переводит индекс к отсчёту после неё.
-    start = front + 1 - PULSE_MARGIN
-    stop = int(falls[0]) + 1 + PULSE_MARGIN
+    fall = int(second_falls[0])
+    bg_start = fall + BASELINE_OFFSET
+    bg_stop = bg_start + BASELINE_SAMPLES
+    if bg_stop > limit:
+        return None, "baseline_window_incomplete"
+
+    background = x[bg_start:bg_stop].astype(np.float64)
+    baseline = float(np.median(background))
+    sigma = 1.4826 * float(np.median(np.abs(background - baseline)))
+    if sigma == 0.0:
+        sigma = float(np.std(background))
+    tolerance = 3.0 * sigma
+
+    # Ищем ближайший устойчивый фон слева и справа от второго импульса.
+    previous_falls = falls[(fronts[0] < falls) & (falls < front)]
+    left_limit = int(previous_falls[0]) + 1 if previous_falls.size else int(fronts[0]) + 1
+    before = baseline_runs(x[left_limit:front + 1], baseline, tolerance)
+    after = baseline_runs(x[fall:limit], baseline, tolerance)
+    if not before.size or not after.size:
+        return None, "baseline_not_reached"
+
+    start = left_limit + int(before[-1]) + 3
+    stop = fall + int(after[0])
     width = stop - start
-    if start - width < 0 or stop > x.size:
+    if width <= 0:
         return None, "incomplete"
-    before = x[start - width:start].sum(dtype=np.float64)
-    after = x[start:stop].sum(dtype=np.float64)
-    area = float(after - before)
+    area = float(x[start:stop].sum(dtype=np.float64)) - baseline * width
     if not np.isfinite(area):
         return None, "invalid"
     return area, "valid"
@@ -127,7 +150,7 @@ buffer = queue.Queue(maxsize=1)
 requests = queue.Queue()
 # Заголовок содержит настройки измерения и коэффициент нормировки этого кадра.
 FRAME_HEADER = struct.Struct("!4sQIBBBdd")
-FRAME_MAGIC = b"PSN2"
+FRAME_MAGIC = b"PSN3"
 FRAME_DTYPE = np.dtype("<f4")
 STREAM_ID = time.time_ns()
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")

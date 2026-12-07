@@ -39,12 +39,13 @@ from PyQt5.QtWidgets import (
 )
 
 
-PULSE_MEASUREMENT = "dynamic_area_normalized_v1"
+PULSE_MEASUREMENT = "baseline_area_normalized_v1"
 PULSE_EDGE_THRESHOLD = 0.01
 MIN_PULSE_THRESHOLD = 0.000001
 MAX_PULSE_THRESHOLD = 100.0
 PULSE_FRONT_DISTANCE = 100
-PULSE_MARGIN = 3
+BASELINE_OFFSET = 5
+BASELINE_SAMPLES = 20
 
 
 def find_gradient_peaks(gradient, threshold, min_distance):
@@ -71,6 +72,12 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
+def baseline_runs(samples, baseline, tolerance):
+    near = np.abs(samples.astype(np.float64, copy=False) - baseline) <= tolerance
+    # Начала серий из трёх соседних отсчётов на уровне подложки.
+    return np.flatnonzero(near[:-2] & near[1:-1] & near[2:])
+
+
 def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD):
     x = np.asarray(ch1, dtype=np.float32)
     if x.size < 3 or not np.isfinite(x).all():
@@ -82,23 +89,39 @@ def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD):
         return None, "second_front_missing"
 
     front = int(fronts[1])
-    falls = find_gradient_peaks(-gradient, threshold, 1)
-    # Спад второго импульса должен находиться перед следующим фронтом.
     limit = int(fronts[2]) if fronts.size > 2 else x.size
-    falls = falls[(front < falls) & (falls < limit)]
-    if not falls.size:
+    falls = find_gradient_peaks(-gradient, threshold, 1)
+    second_falls = falls[(front < falls) & (falls < limit)]
+    if not second_falls.size:
         return None, "second_fall_missing"
 
-    # Для прямоугольного импульса градиент отмечает пару отсчётов
-    # вокруг ступеньки. +1 переводит индекс к отсчёту после неё.
-    start = front + 1 - PULSE_MARGIN
-    stop = int(falls[0]) + 1 + PULSE_MARGIN
+    fall = int(second_falls[0])
+    bg_start = fall + BASELINE_OFFSET
+    bg_stop = bg_start + BASELINE_SAMPLES
+    if bg_stop > limit:
+        return None, "baseline_window_incomplete"
+
+    background = x[bg_start:bg_stop].astype(np.float64)
+    baseline = float(np.median(background))
+    sigma = 1.4826 * float(np.median(np.abs(background - baseline)))
+    if sigma == 0.0:
+        sigma = float(np.std(background))
+    tolerance = 3.0 * sigma
+
+    # Ищем ближайший устойчивый фон слева и справа от второго импульса.
+    previous_falls = falls[(fronts[0] < falls) & (falls < front)]
+    left_limit = int(previous_falls[0]) + 1 if previous_falls.size else int(fronts[0]) + 1
+    before = baseline_runs(x[left_limit:front + 1], baseline, tolerance)
+    after = baseline_runs(x[fall:limit], baseline, tolerance)
+    if not before.size or not after.size:
+        return None, "baseline_not_reached"
+
+    start = left_limit + int(before[-1]) + 3
+    stop = fall + int(after[0])
     width = stop - start
-    if start - width < 0 or stop > x.size:
+    if width <= 0:
         return None, "incomplete"
-    before = x[start - width:start].sum(dtype=np.float64)
-    after = x[start:stop].sum(dtype=np.float64)
-    area = float(after - before)
+    area = float(x[start:stop].sum(dtype=np.float64)) - baseline * width
     if not np.isfinite(area):
         return None, "invalid"
     return area, "valid"
@@ -109,7 +132,7 @@ pg.setConfigOption("foreground", "k")
 
 N = 16384
 FRAME_HEADER = struct.Struct("!4sQIBBBdd")
-FRAME_MAGIC = b"PSN2"
+FRAME_MAGIC = b"PSN3"
 FRAME_DTYPE = np.dtype("<f4")
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
 GAIN_MODES = ("LV", "HV")
@@ -1302,21 +1325,23 @@ class MainWindow(QWidget):
                     lines.append("RP was started without a data destination.")
                 elif rp_data_ip != worker.pc_ip:
                     lines.append(f"RP data target: {rp_data_ip}. This PC: {worker.pc_ip}.")
-            if self.stab_enabled:
-                pulse_state = reply.get("pulse_state")
-                if pulse_state == "second_front_missing":
-                    lines.append("Second CH1 front not found in the capture.")
-                elif pulse_state == "second_fall_missing":
-                    lines.append("Falling edge of the second CH1 pulse not found.")
-                elif pulse_state == "incomplete":
-                    lines.append("Second CH1 pulse or its baseline window is incomplete.")
-                elif pulse_state == "invalid":
-                    lines.append("Second CH1 pulse measurement is invalid.")
-                elif out is None and reply.get("capture_phase") == "waiting_buffer":
+            pulse_state = reply.get("pulse_state")
+            pulse_errors = {
+                "second_front_missing": "Second CH1 front not found in the capture.",
+                "second_fall_missing": "Falling edge of the second CH1 pulse not found.",
+                "baseline_window_incomplete": "Need 20 background samples from five samples after the falling edge.",
+                "baseline_not_reached": "Stable background not found on both sides of the second CH1 pulse.",
+                "incomplete": "Second CH1 pulse is incomplete.",
+                "invalid": "Second CH1 pulse measurement is invalid.",
+            }
+            if pulse_state in pulse_errors:
+                lines.append(pulse_errors[pulse_state])
+            elif self.stab_enabled and out is None:
+                if reply.get("capture_phase") == "waiting_buffer":
                     lines.append("Waiting for the ADC buffer to fill.")
-                elif out is None and pulse_state == "waiting" and reply.get("capture_phase") == "waiting_trigger":
+                elif pulse_state == "waiting" and reply.get("capture_phase") == "waiting_trigger":
                     lines.append("Waiting for the trigger.")
-                elif out is None:
+                else:
                     lines.append("Waiting for a valid second CH1 pulse.")
             if pending is not None:
                 if pending["capture"]["channels"] == "CH2":
