@@ -15,7 +15,7 @@ import time
 import numpy as np
 import paramiko
 import pyqtgraph as pg
-from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QObject, QRunnable, QSignalBlocker, QThreadPool, Qt, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QFontDatabase, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
@@ -40,7 +40,12 @@ from PyQt5.QtWidgets import (
 
 
 DEFAULT_PULSE_WINDOW = 17
-PULSE_MEASUREMENT = "window_mean_volts_configurable"
+PULSE_MEASUREMENT = "window_mean_volts_pc_window_v3"
+PULSE_EDGE_THRESHOLD = 0.01
+MIN_PULSE_THRESHOLD = 0.000001
+MAX_PULSE_THRESHOLD = 100.0
+PULSE_FRONT_DISTANCE = 100
+PULSE_MARGIN = 2
 
 
 def find_gradient_peaks(gradient, threshold, min_distance):
@@ -67,7 +72,37 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
-def measure_second_pulse(ch1, width=DEFAULT_PULSE_WINDOW, threshold=0.01, min_distance=100):
+def detect_pulse_window(ch1, threshold=PULSE_EDGE_THRESHOLD):
+    x = np.asarray(ch1, dtype=np.float32)
+    if x.size < 3 or not np.isfinite(x).all():
+        return None, "invalid"
+
+    gradient = np.gradient(x)
+    fronts = find_gradient_peaks(gradient, threshold, PULSE_FRONT_DISTANCE)
+    if fronts.size < 2:
+        return None, "second_front_missing"
+
+    front = int(fronts[1])
+    falls = find_gradient_peaks(-gradient, threshold, 1)
+    # Спад второго импульса должен находиться перед следующим фронтом.
+    limit = int(fronts[2]) if fronts.size > 2 else x.size
+    falls = falls[(front < falls) & (falls < limit)]
+    if not falls.size:
+        return None, "second_fall_missing"
+
+    # Для прямоугольного импульса градиент отмечает пару отсчётов
+    # вокруг ступеньки. +1 переводит индекс к отсчёту после неё.
+    start = front + 1 - PULSE_MARGIN
+    stop = int(falls[0]) + 1 + PULSE_MARGIN
+    width = stop - start
+    if start - width < 0 or stop > x.size:
+        return None, "incomplete"
+    return width, "valid"
+
+
+def measure_second_pulse(
+    ch1, width=DEFAULT_PULSE_WINDOW, threshold=PULSE_EDGE_THRESHOLD, min_distance=PULSE_FRONT_DISTANCE,
+):
     x = np.asarray(ch1, dtype=np.float32)
     if width < 1 or x.size < max(3, 2 * width):
         return None, "incomplete"
@@ -76,7 +111,7 @@ def measure_second_pulse(ch1, width=DEFAULT_PULSE_WINDOW, threshold=0.01, min_di
     if fronts.size < 2:
         return None, "second_front_missing"
 
-    marker = int(fronts[1]) - 2
+    marker = int(fronts[1]) + 1 - PULSE_MARGIN
     if marker - width < 0 or marker + width > x.size:
         return None, "incomplete"
 
@@ -92,8 +127,8 @@ pg.setConfigOption("background", "w")
 pg.setConfigOption("foreground", "k")
 
 N = 16384
-FRAME_HEADER = struct.Struct("!4sQIBBBH")
-FRAME_MAGIC = b"PSV2"
+FRAME_HEADER = struct.Struct("!4sQIBBBHd")
+FRAME_MAGIC = b"PSV3"
 FRAME_DTYPE = np.dtype("<f4")
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
 GAIN_MODES = ("LV", "HV")
@@ -401,13 +436,14 @@ class StabSignals(QObject):
 
 
 class StabWorker(QRunnable):
-    def __init__(self, host, user, password, launch_command):
+    def __init__(self, host, user, password, launch_command, pulse_threshold):
         super().__init__()
         self.host = host
         self.user = user
         self.password = password
         self.launch_command = launch_command
         self.requests = queue.Queue()
+        self.requests.put_nowait({"cmd": "connect_threshold", "pulse_threshold": pulse_threshold})
         self.stopped = threading.Event()
         self.signals = StabSignals()
 
@@ -531,7 +567,7 @@ class TriggerWorker(QRunnable):
     def __init__(
         self, rp_ip, pc_ip, dec, trig_src, trig_lvl, trig_dly,
         mode_ch1, mode_ch2, ch, remote_script="/root/PowerStab.py",
-        *, out2_base_v=0.5, pulse_window=DEFAULT_PULSE_WINDOW,
+        *, out2_base_v=0.5, pulse_threshold=PULSE_EDGE_THRESHOLD,
     ):
         super().__init__()
         self.rp_ip = rp_ip
@@ -545,7 +581,7 @@ class TriggerWorker(QRunnable):
         self.ch = ch
         self.remote_script = remote_script
         self.out2_base_v = out2_base_v
-        self.pulse_window = pulse_window
+        self.pulse_threshold = pulse_threshold
         self.data_port = 5000
         self.ssh_user = "root"
         self.ssh_pass = "root"
@@ -572,8 +608,8 @@ class TriggerWorker(QRunnable):
             "--mode-ch1", self.mode_ch1,
             "--mode-ch2", self.mode_ch2,
             "--channels", self.ch,
-            "--pulse-window", str(self.pulse_window),
             "--out2-base-v", str(self.out2_base_v),
+            "--pulse-threshold", str(self.pulse_threshold),
         ])
 
     def wait_connection(self):
@@ -609,11 +645,12 @@ class TriggerWorker(QRunnable):
 
             buffer.extend(data)
             while self._is_running and len(buffer) >= FRAME_HEADER.size:
-                magic, stream_id, revision, channel_code, gain1, gain2, width = FRAME_HEADER.unpack_from(buffer)
+                magic, stream_id, revision, channel_code, gain1, gain2, width, threshold = FRAME_HEADER.unpack_from(buffer)
                 if (
                     magic != FRAME_MAGIC or channel_code >= len(CHANNEL_MODES)
                     or gain1 >= len(GAIN_MODES) or gain2 >= len(GAIN_MODES)
                     or not 1 <= width <= N // 2
+                    or not MIN_PULSE_THRESHOLD <= threshold <= MAX_PULSE_THRESHOLD
                 ):
                     self._is_running = False
                     message = RP_VERSION_ERROR if magic != FRAME_MAGIC else "RP sent an invalid frame header."
@@ -632,7 +669,10 @@ class TriggerWorker(QRunnable):
                 packet = np.frombuffer(frame, dtype=FRAME_DTYPE)
                 stream = (stream_id, revision, channels, mode_ch1, mode_ch2)
                 self.record_packet(packet, stream)
-                level, _ = measure_second_pulse(packet[:N], width=width) if channels != "CH2" else (None, "no_ch1")
+                level, _ = (
+                    measure_second_pulse(packet[:N], width=width, threshold=threshold)
+                    if channels != "CH2" else (None, "no_ch1")
+                )
 
                 if dual_channel:
                     self.signals.data.emit((packet[:N], packet[N:]), level, stream)
@@ -855,6 +895,10 @@ class MainWindow(QWidget):
         self.stab_enabled = False
         self.stab_pending = False
         self.current_profile = None
+        self.pulse_window_pending = False
+        self.pulse_window_frame = None
+        self.pulse_window_dirty = False
+        self.pulse_window_error = ""
         self.plot_stream = None
         self.control_error = ""
         self.connection_error = ""
@@ -915,7 +959,27 @@ class MainWindow(QWidget):
         self.pulse_window_input.setFixedSize(60, 25)
         self.pulse_window_input.setRange(1, N // 2)
         self.pulse_window_input.setValue(DEFAULT_PULSE_WINDOW)
-        self.pulse_window_input.setToolTip("Number of samples on each side of the second-pulse marker.")
+        self.pulse_window_input.setToolTip("Pulse window width in samples. Edit or use Update, then press Load to apply.")
+        self.pulse_window_input.valueChanged.connect(self.on_pulse_window_edited)
+        self.pulse_window_update = QPushButton("Update")
+        self.pulse_window_update.setToolTip("Estimate the window from the next CH1 frame and fill in the field.")
+        self.pulse_window_update.clicked.connect(self.update_pulse_window)
+        pulse_window_field = QWidget()
+        pulse_window_row = QHBoxLayout(pulse_window_field)
+        pulse_window_row.setContentsMargins(0, 0, 0, 0)
+        pulse_window_row.addWidget(self.pulse_window_input)
+        pulse_window_row.addWidget(self.pulse_window_update)
+        pulse_window_row.addStretch()
+
+        self.threshold_input = QDoubleSpinBox()
+        self.threshold_input.setFixedSize(90, 25)
+        self.threshold_input.setDecimals(6)
+        self.threshold_input.setRange(MIN_PULSE_THRESHOLD, MAX_PULSE_THRESHOLD)
+        self.threshold_input.setSingleStep(0.001)
+        self.threshold_input.setValue(PULSE_EDGE_THRESHOLD)
+        self.threshold_input.setToolTip(
+            "Minimum CH1 edge gradient in V. Applied on Connect or Load while unlocked."
+        )
 
         self.out2_base_input = QDoubleSpinBox()
         self.out2_base_input.setFixedSize(82, 25)
@@ -996,7 +1060,8 @@ class MainWindow(QWidget):
             ("Channels:", self.ch_input),
             ("Trigger level:", self.trig_lvl),
             ("Trigger delay:", self.trig_dly),
-            ("Pulse window:", self.pulse_window_input),
+            ("Pulse window:", pulse_window_field),
+            ("Threshold (V):", self.threshold_input),
             ("OUT2 base (V):", self.out2_base_input),
         )
         for label, field in fields:
@@ -1104,12 +1169,21 @@ class MainWindow(QWidget):
         profile = self.current_profile or {}
         next_profile = profile.get("pending") or profile
         capture = next_profile.get("capture")
+        active_capture = profile.get("capture")
         can_start = (
             capture is not None and capture["channels"] != "CH2"
             and self.read_pi_inputs() is not None
         )
         self.lock_button.setEnabled(ready and (self.stab_enabled or can_start))
         self.load_button.setEnabled(ready)
+        self.threshold_input.setEnabled(
+            not self.stab_enabled and not self.stab_pending and not self.disconnect_pending
+            and (self.stab_ready or not (self.trigger_worker or self.stab_worker))
+        )
+        self.pulse_window_update.setEnabled(
+            ready and self.wave_connected and not self.stab_enabled and not self.pulse_window_pending
+            and active_capture is not None and active_capture["channels"] != "CH2"
+        )
 
     def toggle_connection(self):
         if self.trigger_worker is not None or self.stab_worker is not None:
@@ -1149,7 +1223,9 @@ class MainWindow(QWidget):
         return {"setpoint_area": target, "kp": kp, "ki": ki}
 
     def load_settings(self):
-        self.send_stab({
+        self.cancel_pulse_window_update()
+        self.pulse_window_error = ""
+        request = {
             "cmd": "load_settings",
             "pulse_window": self.pulse_window_input.value(),
             "out2_base_v": self.out2_base_input.value(),
@@ -1162,7 +1238,56 @@ class MainWindow(QWidget):
                 "trig_lvl": self.trig_lvl.value(),
                 "trig_dly": self.trig_dly.value(),
             },
-        })
+        }
+        if not self.stab_enabled:
+            request["pulse_threshold"] = self.threshold_input.value()
+        self.send_stab(request)
+
+    def update_pulse_window(self):
+        if self.pulse_window_update.isEnabled():
+            self.pulse_window_pending = True
+            self.pulse_window_error = ""
+            self.update_lock_button()
+
+    def cancel_pulse_window_update(self):
+        self.pulse_window_pending = False
+        self.pulse_window_frame = None
+
+    def on_pulse_window_edited(self):
+        self.cancel_pulse_window_update()
+        self.pulse_window_dirty = True
+        self.pulse_window_error = ""
+        self.update_lock_button()
+
+    def set_pulse_window_input(self, width):
+        with QSignalBlocker(self.pulse_window_input):
+            self.pulse_window_input.setValue(width)
+
+    def try_update_pulse_window(self):
+        profile = self.current_profile
+        if not self.pulse_window_pending or not self.stab_ready or self.stab_pending:
+            return
+        if self.stab_enabled or profile["capture"]["channels"] == "CH2":
+            self.cancel_pulse_window_update()
+            return
+        frame = self.pulse_window_frame
+        if frame is None or frame[:2] != (profile["stream_id"], profile["capture_revision"]):
+            return
+
+        self.cancel_pulse_window_update()
+        width, state = detect_pulse_window(frame[2], threshold=self.threshold_input.value())
+        if width is None:
+            reason = {
+                "second_front_missing": "second front missing",
+                "second_fall_missing": "falling edge missing",
+                "incomplete": "pulse or baseline outside the frame",
+                "invalid": "invalid CH1 samples",
+            }[state]
+            self.pulse_window_error = f"Pulse window unchanged: {reason}."
+        else:
+            self.set_pulse_window_input(width)
+            self.pulse_window_dirty = width != profile["pulse_window"]
+        self.update_lock_button()
 
     def show_current_settings(self, reply):
         capture = reply["capture"]
@@ -1173,7 +1298,8 @@ class MainWindow(QWidget):
         self.trig_input.setCurrentText(capture["trig_src"])
         self.trig_lvl.setValue(capture["trig_lvl"])
         self.trig_dly.setValue(capture["trig_dly"])
-        self.pulse_window_input.setValue(reply["pulse_window"])
+        if not self.pulse_window_dirty:
+            self.set_pulse_window_input(reply["pulse_window"])
         self.out2_base_input.setValue(reply["out2_base_v"])
 
     def send_stab(self, request):
@@ -1227,14 +1353,24 @@ class MainWindow(QWidget):
             and reply.get("pulse_measurement") == PULSE_MEASUREMENT
             and "out2_base_v" in reply
             and "pulse_window" in reply
+            and "pulse_threshold" in reply
         )
         if self.stab_ready:
             previous = self.current_profile or {}
             self.current_profile = reply
             self.stab_enabled = reply["stab_enabled"]
             new_connection = previous.get("stream_id") != reply["stream_id"]
+            if self.pulse_window_input.value() == reply["pulse_window"]:
+                self.pulse_window_dirty = False
             if new_connection or previous.get("profile_revision") != reply["profile_revision"]:
                 self.show_current_settings(reply)
+            if (
+                new_connection
+                or (cmd == "load_settings" and not self.stab_enabled)
+                or self.threshold_input.value() == previous.get("pulse_threshold")
+            ):
+                self.threshold_input.setValue(reply["pulse_threshold"])
+            self.try_update_pulse_window()
 
             pi = reply["pi"]
             if new_connection and self.stab_enabled and pi is not None:
@@ -1248,6 +1384,17 @@ class MainWindow(QWidget):
             if self.stab_enabled and out is None:
                 state = "armed"
             lines = [f"PI: {state}", f"OUT2: {out_text}", f"OUT2 base: {reply['out2_base_v']:.5f} V"]
+            if self.pulse_window_pending:
+                lines.append("Pulse window: waiting for the next CH1 frame.")
+            elif self.pulse_window_error:
+                lines.append(self.pulse_window_error)
+            pending = reply["pending"]
+            if self.pulse_window_dirty and (
+                pending is None or pending["pulse_window"] != self.pulse_window_input.value()
+            ):
+                lines.append(f"Pulse window on RP: {reply['pulse_window']} samples. Press Load to apply.")
+            if not self.stab_enabled and self.threshold_input.value() != reply["pulse_threshold"]:
+                lines.append(f"Threshold on RP: {reply['pulse_threshold']:g} V/sample. Press Load to apply.")
             worker = self.trigger_worker
             if worker is not None and not self.wave_connected and "pc_ip" in reply:
                 rp_data_ip = reply["pc_ip"]
@@ -1269,7 +1416,6 @@ class MainWindow(QWidget):
                     lines.append("Waiting for the trigger.")
                 elif out is None:
                     lines.append("Waiting for a valid second CH1 pulse.")
-            pending = reply["pending"]
             if pending is not None:
                 if pending["capture"]["channels"] == "CH2":
                     lines.append("CH2 settings queued. Use Load while unlocked.")
@@ -1427,6 +1573,9 @@ class MainWindow(QWidget):
             return
 
         self.current_profile = None
+        self.pulse_window_pending = True
+        self.pulse_window_frame = None
+        self.pulse_window_error = ""
         self.plot_stream = None
         self.control_error = ""
         self.connection_error = ""
@@ -1451,7 +1600,7 @@ class MainWindow(QWidget):
             ch=self.ch_input.currentText(),
             remote_script=remote_script,
             out2_base_v=self.out2_base_input.value(),
-            pulse_window=self.pulse_window_input.value(),
+            pulse_threshold=self.threshold_input.value(),
         )
         worker.signals.finished.connect(self._on_worker_finished)
         worker.signals.listening.connect(self.start_stab_worker)
@@ -1474,7 +1623,7 @@ class MainWindow(QWidget):
 
         self.stab_worker = StabWorker(
             worker.rp_ip, worker.ssh_user, worker.ssh_pass,
-            worker.remote_launch_command(),
+            worker.remote_launch_command(), worker.pulse_threshold,
         )
         self.stab_worker.signals.reply.connect(self.on_stab_reply)
         self.stab_worker.signals.finished.connect(self.on_stab_finished)
@@ -1499,6 +1648,7 @@ class MainWindow(QWidget):
             return
 
         self.disconnect_pending = True
+        self.cancel_pulse_window_update()
         self.wave_connected = False
         self.stab_ready = False
         self.stab_status.setText(
@@ -1565,6 +1715,13 @@ class MainWindow(QWidget):
         profile = self.current_profile
         if profile is not None and stream_id == profile["stream_id"] and revision < profile["capture_revision"]:
             return
+        if self.pulse_window_pending and channels != "CH2":
+            # Первый кадр может прийти до ответа по управляющему каналу.
+            frame_key = (stream_id, revision)
+            if self.pulse_window_frame is None or self.pulse_window_frame[:2] != frame_key:
+                ch1 = data[0] if channels == "CH1+CH2" else data
+                self.pulse_window_frame = (*frame_key, ch1)
+            self.try_update_pulse_window()
         if stream != self.plot_stream:
             self.plot1.setData([])
             self.plot2.setData([])

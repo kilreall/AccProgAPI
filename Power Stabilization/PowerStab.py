@@ -19,7 +19,12 @@ from concurrent.futures import Future
 log_messages = deque(maxlen=256)
 
 DEFAULT_PULSE_WINDOW = 17
-PULSE_MEASUREMENT = "window_mean_volts_configurable"
+PULSE_MEASUREMENT = "window_mean_volts_pc_window_v3"
+PULSE_EDGE_THRESHOLD = 0.01
+MIN_PULSE_THRESHOLD = 0.000001
+MAX_PULSE_THRESHOLD = 100.0
+PULSE_FRONT_DISTANCE = 100
+PULSE_MARGIN = 2
 DEFAULT_OUT2_BASE_V = 0.5
 last_out2_v = None  # None означает, что OUT2 выключен
 
@@ -48,7 +53,9 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
-def measure_second_pulse(ch1, width=DEFAULT_PULSE_WINDOW, threshold=0.01, min_distance=100):
+def measure_second_pulse(
+    ch1, width=DEFAULT_PULSE_WINDOW, threshold=PULSE_EDGE_THRESHOLD, min_distance=PULSE_FRONT_DISTANCE,
+):
     x = np.asarray(ch1, dtype=np.float32)
     if width < 1 or x.size < max(3, 2 * width):
         return None, "incomplete"
@@ -57,7 +64,7 @@ def measure_second_pulse(ch1, width=DEFAULT_PULSE_WINDOW, threshold=0.01, min_di
     if fronts.size < 2:
         return None, "second_front_missing"
 
-    marker = int(fronts[1]) - 2
+    marker = int(fronts[1]) + 1 - PULSE_MARGIN
     if marker - width < 0 or marker + width > x.size:
         return None, "incomplete"
 
@@ -108,9 +115,9 @@ N = 16384
 
 buffer = queue.Queue(maxsize=1)
 requests = queue.Queue()
-# Заголовок содержит режим захвата и окно измерения именно этого кадра.
-FRAME_HEADER = struct.Struct("!4sQIBBBH")
-FRAME_MAGIC = b"PSV2"
+# Заголовок содержит режим захвата, окно и порог измерения именно этого кадра.
+FRAME_HEADER = struct.Struct("!4sQIBBBHd")
+FRAME_MAGIC = b"PSV3"
 FRAME_DTYPE = np.dtype("<f4")
 STREAM_ID = time.time_ns()
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
@@ -127,6 +134,7 @@ parser.add_argument("--mode-ch1", default="HV")   # ⬅ раздельно
 parser.add_argument("--mode-ch2", default="HV")
 parser.add_argument("--channels")
 parser.add_argument("--pulse-window", type=int, default=DEFAULT_PULSE_WINDOW)
+parser.add_argument("--pulse-threshold", type=float, default=PULSE_EDGE_THRESHOLD)
 parser.add_argument("--out2-base-v", type=float, default=DEFAULT_OUT2_BASE_V)
 
 
@@ -237,6 +245,13 @@ def read_pulse_window(value):
     return value
 
 
+def read_pulse_threshold(value):
+    threshold = float(value)
+    if not MIN_PULSE_THRESHOLD <= threshold <= MAX_PULSE_THRESHOLD:
+        raise ValueError(f"Threshold must be between {MIN_PULSE_THRESHOLD:g} and {MAX_PULSE_THRESHOLD:g} V/sample.")
+    return threshold
+
+
 def configure_acquisition(settings):
     check_rp(rp.rp_AcqSetGain(rp.RP_CH_1, MODE_MAP[settings["mode_ch1"]]), "Усиление CH1")
     check_rp(rp.rp_AcqSetGain(rp.RP_CH_2, MODE_MAP[settings["mode_ch2"]]), "Усиление CH2")
@@ -251,9 +266,9 @@ class AcquisitionError(RuntimeError):
     pass
 
 
-def apply_settings(capture, base_v, width):
+def apply_settings(capture, base_v, width, threshold):
     global capture_settings, capture_revision, profile_revision, pulse_state
-    global out2_base_v, last_out2_v, pulse_window
+    global out2_base_v, last_out2_v, pulse_window, pulse_threshold
 
     capture_changed = capture != capture_settings
     base_changed = base_v != out2_base_v
@@ -279,8 +294,9 @@ def apply_settings(capture, base_v, width):
     if capture_changed:
         capture_settings = capture
         pulse_state = "waiting"
-    if width != pulse_window:
+    if width != pulse_window or threshold != pulse_threshold:
         pulse_window = width
+        pulse_threshold = threshold
         pulse_state = "waiting"
     if base_changed:
         out2_base_v = base_v
@@ -300,14 +316,25 @@ def control_command(request):
         capture = read_capture_settings(request["capture"])
         base_v = read_out2_base(request.get("out2_base_v", out2_base_v))
         width = read_pulse_window(request.get("pulse_window", pulse_window))
+        threshold = read_pulse_threshold(request.get("pulse_threshold", pulse_threshold))
 
         if stab_settings is None:
-            apply_settings(capture, base_v, width)
+            apply_settings(capture, base_v, width, threshold)
             pending_settings = None
-            log_message(f"[RP] Settings loaded. Pulse window = {pulse_window}. OUT2 base = {out2_base_v:.5f} V.")
+            log_message(
+                f"[RP] Settings loaded. Pulse window = {pulse_window}, Threshold = {pulse_threshold:g} V/sample. "
+                f"OUT2 base = {out2_base_v:.5f} V."
+            )
         else:
+            if threshold != pulse_threshold:
+                raise ValueError("Unlock before changing the pulse threshold.")
             pending_settings = {"capture": capture, "out2_base_v": base_v, "pulse_window": width}
             log_message("[RP] Settings queued for the next Lock.")
+    elif cmd == "connect_threshold":
+        threshold = read_pulse_threshold(request["pulse_threshold"])
+        if stab_settings is None and threshold != pulse_threshold:
+            apply_settings(capture_settings, out2_base_v, pulse_window, threshold)
+            log_message(f"[RP] Threshold set during connection: {pulse_threshold:g} V/sample.")
     elif cmd == "start_stab":
         if stab_settings is not None:
             raise ValueError("Unlock before starting PI again.")
@@ -320,7 +347,7 @@ def control_command(request):
         if capture["channels"] == "CH2":
             raise ValueError("PI requires CH1. Apply CH2-only settings with Load while unlocked.")
         if pending_settings is not None:
-            apply_settings(capture, pending_settings["out2_base_v"], pending_settings["pulse_window"])
+            apply_settings(capture, pending_settings["out2_base_v"], pending_settings["pulse_window"], pulse_threshold)
             pending_settings = None
 
         stab_settings = pi["setpoint_area"], pi["kp"], pi["ki"]
@@ -355,6 +382,7 @@ def control_command(request):
         "out2_v": last_out2_v,
         "out2_base_v": out2_base_v,
         "pulse_window": pulse_window,
+        "pulse_threshold": pulse_threshold,
         "capture_phase": capture_phase,
         "pulse_state": pulse_state,
         "pulse_measurement": PULSE_MEASUREMENT,
@@ -512,9 +540,10 @@ def acquisition():
         pulse_level = None
         pulse_state = "no_ch1"
         width = pulse_window
+        threshold = pulse_threshold
         if rp.RP_CH_1 in channels:
             ch1 = samples[channels.index(rp.RP_CH_1)]
-            pulse_level, pulse_state = measure_second_pulse(ch1, width=width)
+            pulse_level, pulse_state = measure_second_pulse(ch1, width=width, threshold=threshold)
 
         if stab_settings is not None and pulse_level is not None:
             target, kp, ki = stab_settings
@@ -547,7 +576,8 @@ def acquisition():
         if args.pc_ip:
             header = FRAME_HEADER.pack(
                 FRAME_MAGIC, STREAM_ID, revision, CHANNEL_MODES.index(settings["channels"]),
-                GAIN_MODES.index(settings["mode_ch1"]), GAIN_MODES.index(settings["mode_ch2"]), width,
+                GAIN_MODES.index(settings["mode_ch1"]), GAIN_MODES.index(settings["mode_ch2"]),
+                width, threshold,
             )
             frame = header + b"".join(
                 channel.astype(FRAME_DTYPE, copy=False).tobytes() for channel in samples
@@ -576,6 +606,7 @@ def sender():
 capture_settings = read_capture_settings(vars(args))
 out2_base_v = read_out2_base(args.out2_base_v)
 pulse_window = read_pulse_window(args.pulse_window)
+pulse_threshold = read_pulse_threshold(args.pulse_threshold)
 check_rp(rp.rp_Init(), "Инициализация RP")
 check_rp(rp.rp_AcqReset(), "Сброс захвата")
 configure_acquisition(capture_settings)

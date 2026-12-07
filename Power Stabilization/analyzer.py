@@ -18,7 +18,7 @@ def load_channel(filename, key="data"):
         return data.astype(np.int32) * q
     
 # data
-codes = load_channel(r"Power Stabilization\39_min_CH1_q0_LV_175msperframe.npz")
+codes = load_channel(r"Power Stabilization\test_CH1_q0_LV.npz")
 data = codes #/ 8191.0*1
 data = data[:13680] # cut при необходимости
 print(f"data shape = {data.shape}")  # например, (100, 16384)
@@ -26,7 +26,7 @@ print(f"data shape = {data.shape}")  # например, (100, 16384)
 # one frame
 plt.figure()
 plt.title("One frame")
-plt.plot(data[8333])
+plt.plot(data[500])
 plt.xlabel("Redpitaya count")
 plt.ylabel("Voltage, [V]")
 
