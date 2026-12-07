@@ -18,13 +18,13 @@ from concurrent.futures import Future
 
 log_messages = deque(maxlen=256)
 
-DEFAULT_PULSE_WINDOW = 17
-PULSE_MEASUREMENT = "window_mean_volts_pc_window_v3"
+PULSE_MEASUREMENT = "dynamic_area_normalized_v1"
+NORMALIZATION_TARGET = 0.140
 PULSE_EDGE_THRESHOLD = 0.01
 MIN_PULSE_THRESHOLD = 0.000001
 MAX_PULSE_THRESHOLD = 100.0
 PULSE_FRONT_DISTANCE = 100
-PULSE_MARGIN = 2
+PULSE_MARGIN = 3
 DEFAULT_OUT2_BASE_V = 0.5
 last_out2_v = None  # None означает, что OUT2 выключен
 
@@ -38,7 +38,7 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     # Для плоской вершины берём середину с округлением вниз.
     peaks = (rising[is_maximum] + 1 + falling[is_maximum]) // 2
     peaks = peaks[gradient[peaks] >= threshold]
-    if peaks.size < 2:
+    if peaks.size < 2 or min_distance <= 1:
         return peaks
 
     # Сначала оставляем самые высокие максимумы градиента.
@@ -53,27 +53,37 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
-def measure_second_pulse(
-    ch1, width=DEFAULT_PULSE_WINDOW, threshold=PULSE_EDGE_THRESHOLD, min_distance=PULSE_FRONT_DISTANCE,
-):
+def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD):
     x = np.asarray(ch1, dtype=np.float32)
-    if width < 1 or x.size < max(3, 2 * width):
-        return None, "incomplete"
+    if x.size < 3 or not np.isfinite(x).all():
+        return None, "invalid"
 
-    fronts = find_gradient_peaks(np.gradient(x), threshold, min_distance)
+    gradient = np.gradient(x)
+    fronts = find_gradient_peaks(gradient, threshold, PULSE_FRONT_DISTANCE)
     if fronts.size < 2:
         return None, "second_front_missing"
 
-    marker = int(fronts[1]) + 1 - PULSE_MARGIN
-    if marker - width < 0 or marker + width > x.size:
-        return None, "incomplete"
+    front = int(fronts[1])
+    falls = find_gradient_peaks(-gradient, threshold, 1)
+    # Спад второго импульса должен находиться перед следующим фронтом.
+    limit = int(fronts[2]) if fronts.size > 2 else x.size
+    falls = falls[(front < falls) & (falls < limit)]
+    if not falls.size:
+        return None, "second_fall_missing"
 
-    before = x[marker - width:marker].sum(dtype=np.float64)
-    after = x[marker:marker + width].sum(dtype=np.float64)
-    level = float(after - before) / width
-    if not np.isfinite(level):
+    # Для прямоугольного импульса градиент отмечает пару отсчётов
+    # вокруг ступеньки. +1 переводит индекс к отсчёту после неё.
+    start = front + 1 - PULSE_MARGIN
+    stop = int(falls[0]) + 1 + PULSE_MARGIN
+    width = stop - start
+    if start - width < 0 or stop > x.size:
+        return None, "incomplete"
+    before = x[start - width:start].sum(dtype=np.float64)
+    after = x[start:stop].sum(dtype=np.float64)
+    area = float(after - before)
+    if not np.isfinite(area):
         return None, "invalid"
-    return level, "valid"
+    return area, "valid"
 
 
 def log_message(message):
@@ -115,9 +125,9 @@ N = 16384
 
 buffer = queue.Queue(maxsize=1)
 requests = queue.Queue()
-# Заголовок содержит режим захвата, окно и порог измерения именно этого кадра.
-FRAME_HEADER = struct.Struct("!4sQIBBBHd")
-FRAME_MAGIC = b"PSV3"
+# Заголовок содержит настройки измерения и коэффициент нормировки этого кадра.
+FRAME_HEADER = struct.Struct("!4sQIBBBdd")
+FRAME_MAGIC = b"PSN2"
 FRAME_DTYPE = np.dtype("<f4")
 STREAM_ID = time.time_ns()
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
@@ -133,7 +143,6 @@ parser.add_argument("--dec", type=int)
 parser.add_argument("--mode-ch1", default="HV")   # ⬅ раздельно
 parser.add_argument("--mode-ch2", default="HV")
 parser.add_argument("--channels")
-parser.add_argument("--pulse-window", type=int, default=DEFAULT_PULSE_WINDOW)
 parser.add_argument("--pulse-threshold", type=float, default=PULSE_EDGE_THRESHOLD)
 parser.add_argument("--out2-base-v", type=float, default=DEFAULT_OUT2_BASE_V)
 
@@ -147,6 +156,8 @@ capture_revision = 0
 profile_revision = 0
 capture_phase = "starting"
 pulse_state = "waiting"
+normalization_pending = False
+normalization_factor = None
 stab_settings = None  # None означает, что ПИ выключен
 stab_run = 0          # номер запуска, чтобы сбрасывать интегратор
 
@@ -239,12 +250,6 @@ def read_out2_base(value):
     return base_v
 
 
-def read_pulse_window(value):
-    if type(value) is not int or not 1 <= value <= N // 2:
-        raise ValueError(f"Pulse window must be an integer from 1 to {N // 2} samples.")
-    return value
-
-
 def read_pulse_threshold(value):
     threshold = float(value)
     if not MIN_PULSE_THRESHOLD <= threshold <= MAX_PULSE_THRESHOLD:
@@ -266,9 +271,9 @@ class AcquisitionError(RuntimeError):
     pass
 
 
-def apply_settings(capture, base_v, width, threshold):
+def apply_settings(capture, base_v, threshold):
     global capture_settings, capture_revision, profile_revision, pulse_state
-    global out2_base_v, last_out2_v, pulse_window, pulse_threshold
+    global out2_base_v, last_out2_v, pulse_threshold
 
     capture_changed = capture != capture_settings
     base_changed = base_v != out2_base_v
@@ -294,8 +299,7 @@ def apply_settings(capture, base_v, width, threshold):
     if capture_changed:
         capture_settings = capture
         pulse_state = "waiting"
-    if width != pulse_window or threshold != pulse_threshold:
-        pulse_window = width
+    if threshold != pulse_threshold:
         pulse_threshold = threshold
         pulse_state = "waiting"
     if base_changed:
@@ -307,6 +311,7 @@ def apply_settings(capture, base_v, width, threshold):
 
 def control_command(request):
     global stab_settings, stab_run, last_out2_v, pending_settings, pulse_state, last_pi
+    global normalization_pending, normalization_factor
 
     if not isinstance(request, dict):
         raise ValueError("Expected a JSON object.")
@@ -315,39 +320,44 @@ def control_command(request):
     if cmd == "load_settings":
         capture = read_capture_settings(request["capture"])
         base_v = read_out2_base(request.get("out2_base_v", out2_base_v))
-        width = read_pulse_window(request.get("pulse_window", pulse_window))
         threshold = read_pulse_threshold(request.get("pulse_threshold", pulse_threshold))
 
         if stab_settings is None:
-            apply_settings(capture, base_v, width, threshold)
+            apply_settings(capture, base_v, threshold)
             pending_settings = None
             log_message(
-                f"[RP] Settings loaded. Pulse window = {pulse_window}, Threshold = {pulse_threshold:g} V/sample. "
+                f"[RP] Settings loaded. Threshold = {pulse_threshold:g} V/sample. "
                 f"OUT2 base = {out2_base_v:.5f} V."
             )
         else:
             if threshold != pulse_threshold:
                 raise ValueError("Unlock before changing the pulse threshold.")
-            pending_settings = {"capture": capture, "out2_base_v": base_v, "pulse_window": width}
+            pending_settings = {"capture": capture, "out2_base_v": base_v}
             log_message("[RP] Settings queued for the next Lock.")
-    elif cmd == "connect_threshold":
+    elif cmd == "connect_normalization":
         threshold = read_pulse_threshold(request["pulse_threshold"])
-        if stab_settings is None and threshold != pulse_threshold:
-            apply_settings(capture_settings, out2_base_v, pulse_window, threshold)
-            log_message(f"[RP] Threshold set during connection: {pulse_threshold:g} V/sample.")
+        if stab_settings is None:
+            if threshold != pulse_threshold:
+                apply_settings(capture_settings, out2_base_v, threshold)
+                log_message(f"[RP] Threshold set during connection: {pulse_threshold:g} V/sample.")
+            normalization_factor = None
+            normalization_pending = True
+            pulse_state = "waiting"
     elif cmd == "start_stab":
         if stab_settings is not None:
             raise ValueError("Unlock before starting PI again.")
         if request.get("pulse_measurement") != PULSE_MEASUREMENT:
-            raise ValueError("Use the paired PC interface with a configurable pulse window.")
+            raise ValueError("Use the paired PC interface for automatic pulse boundaries.")
 
         pi = read_pi_settings(request["pi"])
         capture = pending_settings["capture"] if pending_settings is not None else capture_settings
 
         if capture["channels"] == "CH2":
             raise ValueError("PI requires CH1. Apply CH2-only settings with Load while unlocked.")
+        if normalization_factor is None:
+            raise ValueError("Waiting for a positive second-pulse area to normalize.")
         if pending_settings is not None:
-            apply_settings(capture, pending_settings["out2_base_v"], pending_settings["pulse_window"], pulse_threshold)
+            apply_settings(capture, pending_settings["out2_base_v"], pulse_threshold)
             pending_settings = None
 
         stab_settings = pi["setpoint_area"], pi["kp"], pi["ki"]
@@ -381,8 +391,8 @@ def control_command(request):
         "pid": os.getpid(),
         "out2_v": last_out2_v,
         "out2_base_v": out2_base_v,
-        "pulse_window": pulse_window,
         "pulse_threshold": pulse_threshold,
+        "normalization_factor": normalization_factor,
         "capture_phase": capture_phase,
         "pulse_state": pulse_state,
         "pulse_measurement": PULSE_MEASUREMENT,
@@ -475,6 +485,7 @@ def wait_for_capture(revision, ready):
 
 def acquisition():
     global last_out2_v, capture_phase, pulse_state
+    global normalization_pending, normalization_factor
 
     channel_map = {
         "CH1": (rp.RP_CH_1,),
@@ -539,11 +550,20 @@ def acquisition():
 
         pulse_level = None
         pulse_state = "no_ch1"
-        width = pulse_window
         threshold = pulse_threshold
         if rp.RP_CH_1 in channels:
             ch1 = samples[channels.index(rp.RP_CH_1)]
-            pulse_level, pulse_state = measure_second_pulse(ch1, width=width, threshold=threshold)
+            area, pulse_state = measure_second_pulse_area(ch1, threshold=threshold)
+            if area is not None:
+                if normalization_pending and area > 0.0:
+                    normalization_factor = NORMALIZATION_TARGET / area
+                    normalization_pending = False
+                    log_message(
+                        f"[RP] Pulse area normalized to {NORMALIZATION_TARGET:.3f}. "
+                        f"Reference area = {area:.8g}."
+                    )
+                if normalization_factor is not None:
+                    pulse_level = area * normalization_factor
 
         if stab_settings is not None and pulse_level is not None:
             target, kp, ki = stab_settings
@@ -574,10 +594,11 @@ def acquisition():
         frame_number += 1
 
         if args.pc_ip:
+            factor = float("nan") if normalization_factor is None else normalization_factor
             header = FRAME_HEADER.pack(
                 FRAME_MAGIC, STREAM_ID, revision, CHANNEL_MODES.index(settings["channels"]),
                 GAIN_MODES.index(settings["mode_ch1"]), GAIN_MODES.index(settings["mode_ch2"]),
-                width, threshold,
+                threshold, factor,
             )
             frame = header + b"".join(
                 channel.astype(FRAME_DTYPE, copy=False).tobytes() for channel in samples
@@ -605,7 +626,6 @@ def sender():
 
 capture_settings = read_capture_settings(vars(args))
 out2_base_v = read_out2_base(args.out2_base_v)
-pulse_window = read_pulse_window(args.pulse_window)
 pulse_threshold = read_pulse_threshold(args.pulse_threshold)
 check_rp(rp.rp_Init(), "Инициализация RP")
 check_rp(rp.rp_AcqReset(), "Сброс захвата")

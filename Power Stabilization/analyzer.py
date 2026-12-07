@@ -26,7 +26,7 @@ print(f"data shape = {data.shape}")  # например, (100, 16384)
 # one frame
 plt.figure()
 plt.title("One frame")
-plt.plot(data[500])
+plt.plot(data[300])
 plt.xlabel("Redpitaya count")
 plt.ylabel("Voltage, [V]")
 
