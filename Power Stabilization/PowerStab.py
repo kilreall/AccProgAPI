@@ -18,7 +18,7 @@ from concurrent.futures import Future
 
 log_messages = deque(maxlen=256)
 
-PULSE_MEASUREMENT = "local_edge_baseline_area_normalized_v5"
+PULSE_MEASUREMENT = "local_edge_baseline_area_normalized_v6"
 NORMALIZATION_TARGET = 0.140
 MAX_WIDTH_RATIO = 8
 PULSE_EDGE_THRESHOLD = 0.01
@@ -82,27 +82,32 @@ def background_edge_offset(outward_signal, background, k):
     return None
 
 
-def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0, edge_k=DEFAULT_EDGE_K):
+def measure_second_pulse_area(
+    ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0, edge_scales=(DEFAULT_EDGE_K, DEFAULT_EDGE_K),
+):
     x = np.asarray(ch1, dtype=np.float32)
     if x.size < 3 or not np.isfinite(x).all():
-        return None, "invalid", None
+        return None, "invalid", None, "CH1 needs at least three finite samples."
 
     gradient = np.gradient(x)
     fronts = find_gradient_peaks(gradient, threshold, PULSE_FRONT_DISTANCE)
     if fronts.size < 2:
-        return None, "second_front_missing", None
+        detail = f"Found {fronts.size} rising edges at Threshold={threshold:g} V/sample; need at least two."
+        return None, "second_front_missing", None, detail
 
     front = int(fronts[1])
     limit = int(fronts[2]) if fronts.size > 2 else x.size
     falls = find_gradient_peaks(-gradient, threshold, 1)
     second_falls = falls[(front < falls) & (falls < limit)]
     if not second_falls.size:
-        return None, "second_fall_missing", None
+        detail = f"No falling edge between samples {front} and {limit} at Threshold={threshold:g} V/sample."
+        return None, "second_fall_missing", None, detail
 
     fall = int(second_falls[0])
     edge_distance = fall - front
     if max_width and edge_distance > max_width:
-        return None, "pulse_width_outlier", edge_distance
+        detail = f"Peak distance {edge_distance} samples exceeds limit {max_width}."
+        return None, "pulse_width_outlier", edge_distance, detail
 
     left_limit = max(0, front - EDGE_SEARCH_SAMPLES)
     right_limit = min(limit, fall + EDGE_SEARCH_SAMPLES + 1)
@@ -118,38 +123,49 @@ def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0, 
     left_bg_start = left_bg_stop - BASELINE_SAMPLES
     right_bg_start = trailing + 1 + BASELINE_GAP
     right_bg_stop = right_bg_start + BASELINE_SAMPLES
-    if left_bg_start <= previous_edge or right_bg_stop > limit:
-        return None, "baseline_window_incomplete", None
+    if left_bg_start <= previous_edge:
+        detail = f"Need {BASELINE_SAMPLES} samples for left noise estimate."
+        return None, "baseline_window_incomplete", None, detail
+    if right_bg_stop > limit:
+        detail = f"Need {BASELINE_SAMPLES} samples for right noise estimate."
+        return None, "baseline_window_incomplete", None, detail
 
     # Захватываем внутреннего соседа, чтобы проверить отсчёт на уровне пика градиента.
     left_inside = front + 1
     right_inside = fall - 1
+    left_scale, right_scale = edge_scales
     left_offset = background_edge_offset(
-        x[left_limit:left_inside + 1][::-1], x[left_bg_start:left_bg_stop], edge_k,
+        x[left_limit:left_inside + 1][::-1], x[left_bg_start:left_bg_stop], left_scale,
     )
     right_offset = background_edge_offset(
-        x[right_inside:right_limit], x[right_bg_start:right_bg_stop], edge_k,
+        x[right_inside:right_limit], x[right_bg_start:right_bg_stop], right_scale,
     )
     if left_offset is None or right_offset is None:
-        return None, "baseline_crossing_missing", None
+        sides = ", ".join(
+            side for side, offset in (("left", left_offset), ("right", right_offset)) if offset is None
+        )
+        detail = f"Missing boundary ({sides}) at Range scale left={left_scale:g}, right={right_scale:g}."
+        return None, "baseline_crossing_missing", None, detail
 
     start = left_inside - left_offset
     stop = right_inside + right_offset + 1
     width = stop - start
     if width <= 0:
-        return None, "incomplete", None
+        return None, "incomplete", None, f"Invalid pulse window start={start}, stop={stop}."
     if max_width and width > max_width:
-        return None, "pulse_width_outlier", width
+        detail = f"Final width {width} samples exceeds limit {max_width}."
+        return None, "pulse_width_outlier", width, detail
     # Для площади берём медиану подложки перед уточнённым началом импульса.
     baseline_stop = start - BASELINE_GAP
     baseline_start = baseline_stop - BASELINE_SAMPLES
     if baseline_start <= previous_edge:
-        return None, "baseline_window_incomplete", width
+        detail = f"Need {BASELINE_SAMPLES} samples before start={start} to subtract the background."
+        return None, "baseline_window_incomplete", width, detail
     baseline = float(np.median(x[baseline_start:baseline_stop].astype(np.float64)))
     area = float(x[start:stop].sum(dtype=np.float64)) - width * baseline
     if not np.isfinite(area):
-        return None, "invalid", None
-    return area, "valid", width
+        return None, "invalid", None, "Background-subtracted area is not finite."
+    return area, "valid", width, None
 
 
 def log_message(message):
@@ -192,8 +208,8 @@ N = 16384
 buffer = queue.Queue(maxsize=1)
 requests = queue.Queue()
 # Заголовок содержит настройки измерения, нормировку и предел ширины этого кадра.
-FRAME_HEADER = struct.Struct("!4sQIBBBdddH")
-FRAME_MAGIC = b"PSN7"
+FRAME_HEADER = struct.Struct("!4sQIBBBddddH")
+FRAME_MAGIC = b"PSN8"
 FRAME_DTYPE = np.dtype("<f4")
 STREAM_ID = time.time_ns()
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
@@ -211,6 +227,8 @@ parser.add_argument("--mode-ch2", default="HV")
 parser.add_argument("--channels")
 parser.add_argument("--pulse-threshold", type=float, default=PULSE_EDGE_THRESHOLD)
 parser.add_argument("--edge-k", type=float, default=DEFAULT_EDGE_K)
+parser.add_argument("--edge-k-left", type=float)
+parser.add_argument("--edge-k-right", type=float)
 parser.add_argument("--out2-base-v", type=float, default=DEFAULT_OUT2_BASE_V)
 
 
@@ -332,6 +350,13 @@ def read_edge_k(value):
     return k
 
 
+def read_edge_scales(request, defaults):
+    return (
+        read_edge_k(request.get("edge_k_left", request.get("edge_k", defaults[0]))),
+        read_edge_k(request.get("edge_k_right", request.get("edge_k", defaults[1]))),
+    )
+
+
 def configure_acquisition(settings):
     check_rp(rp.rp_AcqSetGain(rp.RP_CH_1, MODE_MAP[settings["mode_ch1"]]), "Усиление CH1")
     check_rp(rp.rp_AcqSetGain(rp.RP_CH_2, MODE_MAP[settings["mode_ch2"]]), "Усиление CH2")
@@ -346,9 +371,9 @@ class AcquisitionError(RuntimeError):
     pass
 
 
-def apply_settings(capture, base_v, threshold, k):
+def apply_settings(capture, base_v, threshold, scales):
     global capture_settings, capture_revision, profile_revision, pulse_state
-    global out2_base_v, last_out2_v, pulse_threshold, edge_k
+    global out2_base_v, last_out2_v, pulse_threshold, edge_scales
 
     capture_changed = capture != capture_settings
     base_changed = base_v != out2_base_v
@@ -374,9 +399,9 @@ def apply_settings(capture, base_v, threshold, k):
     if capture_changed:
         capture_settings = capture
         pulse_state = "waiting"
-    if threshold != pulse_threshold or k != edge_k:
+    if threshold != pulse_threshold or scales != edge_scales:
         pulse_threshold = threshold
-        edge_k = k
+        edge_scales = scales
         pulse_state = "waiting"
     if base_changed:
         out2_base_v = base_v
@@ -404,29 +429,33 @@ def control_command(request):
         capture = read_capture_settings(request["capture"])
         base_v = read_out2_base(request.get("out2_base_v", out2_base_v))
         threshold = read_pulse_threshold(request.get("pulse_threshold", pulse_threshold))
-        k = read_edge_k(request.get("edge_k", edge_k))
+        scales = read_edge_scales(request, edge_scales)
 
         if stab_settings is None:
-            apply_settings(capture, base_v, threshold, k)
+            apply_settings(capture, base_v, threshold, scales)
             pending_settings = None
             log_message(
                 f"[RP] Settings loaded. Threshold = {pulse_threshold:g} V/sample. "
-                f"Edge k = {edge_k:g}. OUT2 base = {out2_base_v:.5f} V."
+                f"Range scale left = {edge_scales[0]:g}, right = {edge_scales[1]:g}. "
+                f"OUT2 base = {out2_base_v:.5f} V."
             )
         else:
             if threshold != pulse_threshold:
                 raise ValueError("Unlock before changing the pulse threshold.")
-            if k != edge_k:
-                raise ValueError("Unlock before changing edge k.")
+            if scales != edge_scales:
+                raise ValueError("Unlock before changing Range scale.")
             pending_settings = {"capture": capture, "out2_base_v": base_v}
             log_message("[RP] Settings queued for the next Lock.")
     elif cmd == "connect_normalization":
         threshold = read_pulse_threshold(request["pulse_threshold"])
-        k = read_edge_k(request.get("edge_k", edge_k))
+        scales = read_edge_scales(request, edge_scales)
         if stab_settings is None:
-            if threshold != pulse_threshold or k != edge_k:
-                apply_settings(capture_settings, out2_base_v, threshold, k)
-                log_message(f"[RP] Threshold = {pulse_threshold:g} V/sample. Edge k = {edge_k:g}.")
+            if threshold != pulse_threshold or scales != edge_scales:
+                apply_settings(capture_settings, out2_base_v, threshold, scales)
+                log_message(
+                    f"[RP] Threshold = {pulse_threshold:g} V/sample. "
+                    f"Range scale left = {edge_scales[0]:g}, right = {edge_scales[1]:g}."
+                )
             normalization_factor = None
             normalization_width_ticks = None
             normalization_pending = True
@@ -445,7 +474,7 @@ def control_command(request):
         if normalization_factor is None:
             raise ValueError("Waiting for a positive second-pulse area to normalize.")
         if pending_settings is not None:
-            apply_settings(capture, pending_settings["out2_base_v"], pulse_threshold, edge_k)
+            apply_settings(capture, pending_settings["out2_base_v"], pulse_threshold, edge_scales)
             pending_settings = None
 
         stab_settings = pi["setpoint_area"], pi["kp"], pi["ki"]
@@ -480,7 +509,8 @@ def control_command(request):
         "out2_v": last_out2_v,
         "out2_base_v": out2_base_v,
         "pulse_threshold": pulse_threshold,
-        "edge_k": edge_k,
+        "edge_k_left": edge_scales[0],
+        "edge_k_right": edge_scales[1],
         "normalization_factor": normalization_factor,
         "pulse_width_limit": pulse_width_limit(capture_settings["dec"]),
         "capture_phase": capture_phase,
@@ -639,17 +669,18 @@ def acquisition():
             samples.append(adc_buffer)
 
         pulse_level = None
-        previous_pulse_state = pulse_state
         pulse_state = "no_ch1"
         threshold = pulse_threshold
-        k = edge_k
+        frame_edge_scales = edge_scales
         max_width = pulse_width_limit(settings["dec"])
         if rp.RP_CH_1 in channels:
             ch1 = samples[channels.index(rp.RP_CH_1)]
-            area, pulse_state, width = measure_second_pulse_area(
-                ch1, threshold=threshold, max_width=max_width, edge_k=k,
+            area, pulse_state, width, detail = measure_second_pulse_area(
+                ch1, threshold=threshold, max_width=max_width, edge_scales=frame_edge_scales,
             )
-            if area is not None:
+            if area is None:
+                log_message(f"[RP] Frame {frame_number} skipped [{pulse_state}]: {detail}")
+            else:
                 if normalization_pending and area > 0.0:
                     normalization_factor = NORMALIZATION_TARGET / area
                     normalization_width_ticks = width * settings["dec"]
@@ -661,11 +692,9 @@ def acquisition():
                     )
                 if normalization_factor is not None:
                     pulse_level = area * normalization_factor
-            elif pulse_state != previous_pulse_state:
-                if pulse_state == "pulse_width_outlier":
+                else:
                     log_message(
-                        f"[RP] Frame {frame_number} skipped: pulse width candidate {width} samples "
-                        f"exceeds limit {max_width}."
+                        f"[RP] Frame {frame_number} skipped [not_normalized]: No reference area (area={area:.8g})."
                     )
 
         if stab_settings is not None and pulse_level is not None:
@@ -701,7 +730,7 @@ def acquisition():
             header = FRAME_HEADER.pack(
                 FRAME_MAGIC, STREAM_ID, revision, CHANNEL_MODES.index(settings["channels"]),
                 GAIN_MODES.index(settings["mode_ch1"]), GAIN_MODES.index(settings["mode_ch2"]),
-                threshold, k, factor, max_width,
+                threshold, *frame_edge_scales, factor, max_width,
             )
             frame = header + b"".join(
                 channel.astype(FRAME_DTYPE, copy=False).tobytes() for channel in samples
@@ -730,7 +759,10 @@ def sender():
 capture_settings = read_capture_settings(vars(args))
 out2_base_v = read_out2_base(args.out2_base_v)
 pulse_threshold = read_pulse_threshold(args.pulse_threshold)
-edge_k = read_edge_k(args.edge_k)
+edge_scales = (
+    read_edge_k(args.edge_k if args.edge_k_left is None else args.edge_k_left),
+    read_edge_k(args.edge_k if args.edge_k_right is None else args.edge_k_right),
+)
 check_rp(rp.rp_Init(), "Инициализация RP")
 check_rp(rp.rp_AcqReset(), "Сброс захвата")
 configure_acquisition(capture_settings)
