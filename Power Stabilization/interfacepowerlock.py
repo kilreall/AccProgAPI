@@ -30,15 +30,19 @@ REMOTE_SCRIPT = f"/root/{SCRIPT_NAME}"
 SETTINGS_NAME = "rp_acq_settings.json"
 DATA_PORT = 5000
 CONTROL_PORT = 5001
-TELEMETRY_FORMAT = "pulse_level_tcp_v1"
+TELEMETRY_FORMAT = "pulse_level_tcp_v2"
 TELEMETRY_PACKET = struct.Struct("!4sQd")
-TELEMETRY_MAGIC = b"PSL1"
+TELEMETRY_MAGIC = b"PSL2"
 DECIMATIONS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 TRIGGER_SOURCES = ("CHA_PE", "CHA_NE", "CHB_PE", "CHB_NE")
 GAIN_MODES = ("LV", "HV")
+MIN_PULSE_THRESHOLD = 0.000001
+MAX_PULSE_THRESHOLD = 100.0
+MAX_EDGE_K = 1000.0
+WAITING_FOR_PULSE = "Waiting for a valid second CH1 pulse…"
 DEFAULT_ACQ = {
     "dec": 256, "trig_src": "CHB_PE", "trig_lvl": 1.0, "trig_dly": -6800,
-    "mode_ch1": "LV", "mode_ch2": "HV", "pulse_window": 17,
+    "mode_ch1": "LV", "mode_ch2": "HV", "pulse_threshold": 0.01, "edge_k": 12.0,
 }
 
 
@@ -57,15 +61,19 @@ def normalize_settings(data):
     ):
         if settings[key] not in valid:
             raise ValueError(f"Invalid value for {key}.")
-    for key, low, high in (("trig_dly", -8192, 100000), ("pulse_window", 1, 8192)):
-        if type(settings[key]) is not int or not low <= settings[key] <= high:
-            raise ValueError(f"Invalid value for {key}.")
+    if type(settings["trig_dly"]) is not int or not -8192 <= settings["trig_dly"] <= 100000:
+        raise ValueError("Invalid trigger delay.")
     if type(settings["dec"]) is not int:
         raise ValueError("Decimation must be an integer.")
-    level = float(settings["trig_lvl"])
-    if not -20.0 <= level <= 20.0:
-        raise ValueError("Trigger level must be between -20 and 20 V.")
-    settings["trig_lvl"] = level
+    for key, low, high in (
+        ("trig_lvl", -20.0, 20.0),
+        ("pulse_threshold", MIN_PULSE_THRESHOLD, MAX_PULSE_THRESHOLD),
+        ("edge_k", 0.0, MAX_EDGE_K),
+    ):
+        value = float(settings[key])
+        if not low <= value <= high:
+            raise ValueError(f"Invalid value for {key}.")
+        settings[key] = value
     return settings
 
 
@@ -458,9 +466,10 @@ class AcquisitionDialog(QDialog):
         self.trig_lvl = voltage_input(-20, 20, 4, step=0.1)
         self.trig_dly = QSpinBox()
         self.trig_dly.setRange(-8192, 100000)
-        self.pulse_window = QSpinBox()
-        self.pulse_window.setRange(1, 8192)
-        self.pulse_window.setToolTip("Samples on each side of the second-pulse marker.")
+        self.pulse_threshold = voltage_input(MIN_PULSE_THRESHOLD, MAX_PULSE_THRESHOLD, 6, step=0.001)
+        self.pulse_threshold.setToolTip("Minimum CH1 edge gradient in V/sample.")
+        self.edge_k = voltage_input(0.0, MAX_EDGE_K, 3, step=1.0)
+        self.edge_k.setToolTip("Multiplier for the background step measured separately at each edge.")
 
         fields = QFormLayout()
         fields.addRow("Decimation", self.dec)
@@ -469,7 +478,8 @@ class AcquisitionDialog(QDialog):
         fields.addRow("Mode CH2", self.mode_ch2)
         fields.addRow("Trigger level (V)", self.trig_lvl)
         fields.addRow("Trigger delay (samples)", self.trig_dly)
-        fields.addRow("Pulse window (samples)", self.pulse_window)
+        fields.addRow("Threshold (V/sample)", self.pulse_threshold)
+        fields.addRow("Range scale", self.edge_k)
         self.load_button = QPushButton("Load")
         self.load_button.clicked.connect(self._load)
         close_button = QPushButton("Close")
@@ -496,14 +506,15 @@ class AcquisitionDialog(QDialog):
         self.mode_ch2.setCurrentText(settings["mode_ch2"])
         self.trig_lvl.setValue(settings["trig_lvl"])
         self.trig_dly.setValue(settings["trig_dly"])
-        self.pulse_window.setValue(settings["pulse_window"])
+        self.pulse_threshold.setValue(settings["pulse_threshold"])
+        self.edge_k.setValue(settings["edge_k"])
 
     def _load(self):
         self.load_clicked.emit({
             "dec": int(self.dec.currentText()), "trig_src": self.trig_src.currentText(),
             "mode_ch1": self.mode_ch1.currentText(), "mode_ch2": self.mode_ch2.currentText(),
             "trig_lvl": self.trig_lvl.value(), "trig_dly": self.trig_dly.value(),
-            "pulse_window": self.pulse_window.value(),
+            "pulse_threshold": self.pulse_threshold.value(), "edge_k": self.edge_k.value(),
         })
 
 
@@ -517,6 +528,7 @@ class MainWindow(QWidget):
         self.worker = None
         self.upload_worker = None
         self.ready = False
+        self.normalized = False
         self.locked = False
         self.lock_pending = False
         self.disconnecting = False
@@ -529,7 +541,7 @@ class MainWindow(QWidget):
         self.ip_input = QLineEdit(DEFAULT_RP_IP)
         self.ip_input.setFixedWidth(self.ip_input.fontMetrics().horizontalAdvance("255.255.255.255") + 12)
         self.setpoint = voltage_input(-1e9, 1e9, 6)
-        self.setpoint.setToolTip("Second-pulse level setpoint in volts.")
+        self.setpoint.setToolTip("Second-pulse level setpoint. The first valid pulse is scaled to 0.140 V.")
         self.kp_input = QLineEdit("0")
         self.ki_input = QLineEdit("0")
         self.out2 = readout()
@@ -606,8 +618,8 @@ class MainWindow(QWidget):
         readout_width = self.pulse_level.fontMetrics().horizontalAdvance("-40.000000 V") + 2
         self.out2.setMinimumWidth(readout_width)
         self.pulse_level.setMinimumWidth(readout_width)
-        panel.addWidget(QLabel("Pulse lvl"), 0, 3)
-        panel.addWidget(self.pulse_level, 0, 4)
+        panel.addWidget(QLabel("Pulse lvl"), 1, 3)
+        panel.addWidget(self.pulse_level, 1, 4)
         panel.addWidget(QLabel("OUT2"), lock_row, 3)
         panel.addWidget(self.out2, lock_row, 4)
         panel.setColumnStretch(5, 1)
@@ -649,7 +661,9 @@ class MainWindow(QWidget):
         self.ip_input.setEnabled(self.worker is None and self.upload_worker is None and not busy)
         self.upload_button.setEnabled(self.upload_worker is None and not busy)
         self.lock_button.setText("Unlock" if self.locked else "Lock")
-        self.lock_button.setEnabled(self.ready and not self.lock_pending and not busy)
+        self.lock_button.setEnabled(
+            self.ready and (self.locked or self.normalized) and not self.lock_pending and not busy
+        )
         self.base_input.setEnabled(not starting and not busy)
         self.acq_dialog.load_button.setEnabled(not starting and not busy and self.load_pending is None)
 
@@ -696,13 +710,17 @@ class MainWindow(QWidget):
 
     def _sync_status(self, reply):
         self.locked = reply["stab_enabled"]
+        self.normalized = reply["normalization_factor"] is not None
         output = reply["out2_v"]
         self.out2.setText("—" if output is None else f"{output:.5f} V")
         self.remote_base = reply["out2_base_v"]
         profile = reply["pending"] or reply
-        self.remote_acq = {**profile["capture"], "pulse_window": profile["pulse_window"]}
+        self.remote_acq = {
+            **profile["capture"], "pulse_threshold": profile["pulse_threshold"], "edge_k": profile["edge_k"],
+        }
 
     def _reply(self, cmd, reply):
+        was_normalized = self.normalized
         success = reply.get("ok", False)
         if success:
             previous_base = self.remote_base
@@ -722,7 +740,12 @@ class MainWindow(QWidget):
                 self.ki_input.setText(str(pi["ki"]))
             if self.acq_dialog.isVisible():
                 self.acq_dialog.fill(self.remote_acq)
-            self._message("Locked" if self.locked else "Connected")
+            if self.locked:
+                self._message("Locked")
+            else:
+                self._message("Connected" if self.normalized else WAITING_FOR_PULSE)
+        elif cmd == "status" and success and self.ready and not self.locked and self.normalized != was_normalized:
+            self._message("Connected" if self.normalized else WAITING_FOR_PULSE)
         elif cmd == "load_settings":
             settings = self.load_pending
             self.load_pending = None
@@ -761,7 +784,7 @@ class MainWindow(QWidget):
     def _connection_finished(self):
         self.worker.deleteLater()
         self.worker = None
-        self.ready = self.locked = self.disconnecting = self.lock_pending = False
+        self.ready = self.locked = self.normalized = self.disconnecting = self.lock_pending = False
         self.base_dirty = False
         self.base_sent = self.load_pending = self.remote_acq = None
         self.base_timer.stop()
@@ -823,8 +846,10 @@ class MainWindow(QWidget):
     def _load_acq(self, settings):
         if self.ready and not self.disconnecting:
             self.load_pending = settings
-            capture = {key: value for key, value in settings.items() if key != "pulse_window"}
-            self.worker.send("load_settings", capture=capture, pulse_window=settings["pulse_window"])
+            capture = settings.copy()
+            threshold = capture.pop("pulse_threshold")
+            edge_k = capture.pop("edge_k")
+            self.worker.send("load_settings", capture=capture, pulse_threshold=threshold, edge_k=edge_k)
             self.acq_dialog.message.setText("Sending to Red Pitaya…")
             self._update_buttons()
         elif self.worker is None:

@@ -39,10 +39,12 @@ from PyQt5.QtWidgets import (
 )
 
 
-PULSE_MEASUREMENT = "local_edge_baseline_area_normalized_v3"
+PULSE_MEASUREMENT = "local_edge_baseline_area_normalized_v5"
 PULSE_EDGE_THRESHOLD = 0.01
 MIN_PULSE_THRESHOLD = 0.000001
 MAX_PULSE_THRESHOLD = 100.0
+DEFAULT_EDGE_K = 12.0
+MAX_EDGE_K = 1000.0
 PULSE_FRONT_DISTANCE = 100
 EDGE_SEARCH_SAMPLES = 50
 EDGE_GRADIENT_FRACTION = 0.10
@@ -83,14 +85,21 @@ def edge_extent(outward_gradient):
     return int(np.flatnonzero(active)[-1])
 
 
-def background_matches(signal, background):
-    background = background.astype(np.float64)
-    center = np.median(background)
-    sigma = np.std(background, ddof=1)
-    return np.flatnonzero(np.abs(signal.astype(np.float64) - center) <= 12*sigma)
+def background_edge_offset(outward_signal, background, k):
+    sigma = np.mean(np.abs(np.diff(background.astype(np.float64))))
+    step_limit = k * sigma
+    signal = outward_signal.astype(np.float64)
+    # Сосед со стороны подложки задаёт одну полосу для текущего и внутреннего отсчётов.
+    outer = signal[2:]
+    current_in_band = np.abs(signal[1:-1] - outer) <= step_limit
+    inner_outside_band = np.abs(signal[:-2] - outer) > step_limit
+    matches = np.flatnonzero(current_in_band & inner_outside_band)
+    if matches.size:
+        return int(matches[0]) + 1
+    return None
 
 
-def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0):
+def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0, edge_k=DEFAULT_EDGE_K):
     x = np.asarray(ch1, dtype=np.float32)
     if x.size < 3 or not np.isfinite(x).all():
         return None, "invalid", None, None
@@ -129,23 +138,29 @@ def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0):
     if left_bg_start <= previous_edge or right_bg_stop > limit:
         return None, "baseline_window_incomplete", None, None
 
-    left_matches = background_matches(x[left_limit:front + 1], x[left_bg_start:left_bg_stop])
-    right_matches = background_matches(x[fall:right_limit], x[right_bg_start:right_bg_stop])
-    if not left_matches.size or not right_matches.size:
+    # Захватываем внутреннего соседа, чтобы проверить отсчёт на уровне пика градиента.
+    left_inside = front + 1
+    right_inside = fall - 1
+    left_offset = background_edge_offset(
+        x[left_limit:left_inside + 1][::-1], x[left_bg_start:left_bg_stop], edge_k,
+    )
+    right_offset = background_edge_offset(
+        x[right_inside:right_limit], x[right_bg_start:right_bg_stop], edge_k,
+    )
+    if left_offset is None or right_offset is None:
         return None, "baseline_crossing_missing", None, None
 
-    # Берём ближайшее к фронту попадание слева и ближайшее к спаду справа.
-    start = left_limit + int(left_matches[-1])
-    stop = fall + int(right_matches[0]) + 1
+    start = left_inside - left_offset
+    stop = right_inside + right_offset + 1
     width = stop - start
     if width <= 0:
         return None, "incomplete", None, None
     if max_width and width > max_width:
         return None, "pulse_width_outlier", width, None
-    # Подложку оцениваем отдельно, после найденного конца импульса.
-    baseline_start = stop + BASELINE_GAP
-    baseline_stop = baseline_start + BASELINE_SAMPLES
-    if baseline_stop > limit:
+    # Для площади берём медиану подложки перед уточнённым началом импульса.
+    baseline_stop = start - BASELINE_GAP
+    baseline_start = baseline_stop - BASELINE_SAMPLES
+    if baseline_start <= previous_edge:
         return None, "baseline_window_incomplete", width, None
     baseline = float(np.median(x[baseline_start:baseline_stop].astype(np.float64)))
     area = float(x[start:stop].sum(dtype=np.float64)) - width * baseline
@@ -158,8 +173,8 @@ pg.setConfigOption("background", "w")
 pg.setConfigOption("foreground", "k")
 
 N = 16384
-FRAME_HEADER = struct.Struct("!4sQIBBBddH")
-FRAME_MAGIC = b"PSN6"
+FRAME_HEADER = struct.Struct("!4sQIBBBdddH")
+FRAME_MAGIC = b"PSN7"
 FRAME_DTYPE = np.dtype("<f4")
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
 GAIN_MODES = ("LV", "HV")
@@ -467,14 +482,16 @@ class StabSignals(QObject):
 
 
 class StabWorker(QRunnable):
-    def __init__(self, host, user, password, launch_command, pulse_threshold):
+    def __init__(self, host, user, password, launch_command, pulse_threshold, edge_k):
         super().__init__()
         self.host = host
         self.user = user
         self.password = password
         self.launch_command = launch_command
         self.requests = queue.Queue()
-        self.requests.put_nowait({"cmd": "connect_normalization", "pulse_threshold": pulse_threshold})
+        self.requests.put_nowait({
+            "cmd": "connect_normalization", "pulse_threshold": pulse_threshold, "edge_k": edge_k,
+        })
         self.stopped = threading.Event()
         self.signals = StabSignals()
 
@@ -598,7 +615,7 @@ class TriggerWorker(QRunnable):
     def __init__(
         self, rp_ip, pc_ip, dec, trig_src, trig_lvl, trig_dly,
         mode_ch1, mode_ch2, ch, remote_script="/root/PowerStab.py",
-        *, out2_base_v=0.5, pulse_threshold=PULSE_EDGE_THRESHOLD,
+        *, out2_base_v=0.5, pulse_threshold=PULSE_EDGE_THRESHOLD, edge_k=DEFAULT_EDGE_K,
     ):
         super().__init__()
         self.rp_ip = rp_ip
@@ -613,6 +630,7 @@ class TriggerWorker(QRunnable):
         self.remote_script = remote_script
         self.out2_base_v = out2_base_v
         self.pulse_threshold = pulse_threshold
+        self.edge_k = edge_k
         self.data_port = 5000
         self.ssh_user = "root"
         self.ssh_pass = "root"
@@ -641,6 +659,7 @@ class TriggerWorker(QRunnable):
             "--channels", self.ch,
             "--out2-base-v", str(self.out2_base_v),
             "--pulse-threshold", str(self.pulse_threshold),
+            "--edge-k", str(self.edge_k),
         ])
 
     def wait_connection(self):
@@ -678,12 +697,13 @@ class TriggerWorker(QRunnable):
             while self._is_running and len(buffer) >= FRAME_HEADER.size:
                 (
                     magic, stream_id, revision, channel_code, gain1, gain2,
-                    threshold, normalization_factor, max_width,
+                    threshold, edge_k, normalization_factor, max_width,
                 ) = FRAME_HEADER.unpack_from(buffer)
                 if (
                     magic != FRAME_MAGIC or channel_code >= len(CHANNEL_MODES)
                     or gain1 >= len(GAIN_MODES) or gain2 >= len(GAIN_MODES)
                     or not MIN_PULSE_THRESHOLD <= threshold <= MAX_PULSE_THRESHOLD
+                    or not 0.0 <= edge_k <= MAX_EDGE_K
                     or max_width > N
                 ):
                     self._is_running = False
@@ -708,7 +728,7 @@ class TriggerWorker(QRunnable):
                 pulse_bounds = None
                 if channels != "CH2":
                     area, pulse_state, candidate_width, pulse_bounds = measure_second_pulse_area(
-                        packet[:N], threshold=threshold, max_width=max_width,
+                        packet[:N], threshold=threshold, max_width=max_width, edge_k=edge_k,
                     )
                     if pulse_state != "pulse_width_outlier":
                         width = candidate_width
@@ -1000,6 +1020,23 @@ class MainWindow(QWidget):
             "Minimum CH1 edge gradient in V/sample. Applied on Connect or Load while unlocked."
         )
 
+        self.edge_k_input = QDoubleSpinBox()
+        self.edge_k_input.setFixedSize(72, 25)
+        self.edge_k_input.setDecimals(3)
+        self.edge_k_input.setRange(0.0, MAX_EDGE_K)
+        self.edge_k_input.setValue(DEFAULT_EDGE_K)
+        self.edge_k_input.setToolTip(
+            "Multiplier for the background step on each edge. Applied on Connect or Load while unlocked."
+        )
+        threshold_row = QWidget()
+        threshold_layout = QGridLayout(threshold_row)
+        threshold_layout.setContentsMargins(0, 0, 0, 0)
+        threshold_layout.addWidget(QLabel("Threshold (V/sample):"), 0, 0)
+        threshold_layout.addWidget(QLabel("Range scale"), 0, 1)
+        threshold_layout.addWidget(self.threshold_input, 1, 0, Qt.AlignLeft)
+        threshold_layout.addWidget(self.edge_k_input, 1, 1, Qt.AlignLeft)
+        threshold_layout.setColumnStretch(2, 1)
+
         self.out2_base_input = QDoubleSpinBox()
         self.out2_base_input.setFixedSize(82, 25)
         self.out2_base_input.setDecimals(5)
@@ -1029,7 +1066,7 @@ class MainWindow(QWidget):
         self.lock_button = QPushButton("Lock")
         self.lock_button.clicked.connect(self.toggle_lock)
         self.lock_button.setToolTip("Start PI using the current Power, Ki and Kp.")
-        self.load_button.setToolTip("Send acquisition settings, threshold and OUT2 base to Red Pitaya.")
+        self.load_button.setToolTip("Send acquisition settings, threshold, range scale and OUT2 base to Red Pitaya.")
         self.area_input.valueChanged.connect(self.update_lock_button)
         self.ki_input.textChanged.connect(self.update_lock_button)
         self.kp_input.textChanged.connect(self.update_lock_button)
@@ -1086,12 +1123,13 @@ class MainWindow(QWidget):
             ("Channels:", self.ch_input),
             ("Trigger level:", self.trig_lvl),
             ("Trigger delay:", self.trig_dly),
-            ("Threshold (V/sample):", self.threshold_input),
-            ("OUT2 base (V):", self.out2_base_input),
         )
         for label, field in fields:
             left_layout.addWidget(QLabel(label))
             left_layout.addWidget(field)
+        left_layout.addWidget(threshold_row)
+        left_layout.addWidget(QLabel("OUT2 base (V):"))
+        left_layout.addWidget(self.out2_base_input)
 
         connection_row = QHBoxLayout()
         connection_row.addWidget(self.connection_button)
@@ -1216,10 +1254,12 @@ class MainWindow(QWidget):
         )
         self.lock_button.setEnabled(ready and (self.stab_enabled or can_start))
         self.load_button.setEnabled(ready)
-        self.threshold_input.setEnabled(
+        edge_settings_enabled = (
             not self.stab_enabled and not self.stab_pending and not self.disconnect_pending
             and (self.stab_ready or not (self.trigger_worker or self.stab_worker))
         )
+        self.threshold_input.setEnabled(edge_settings_enabled)
+        self.edge_k_input.setEnabled(edge_settings_enabled)
 
     def toggle_connection(self):
         if self.trigger_worker is not None or self.stab_worker is not None:
@@ -1274,6 +1314,7 @@ class MainWindow(QWidget):
         }
         if not self.stab_enabled:
             request["pulse_threshold"] = self.threshold_input.value()
+            request["edge_k"] = self.edge_k_input.value()
         self.send_stab(request)
 
     def show_current_settings(self, reply):
@@ -1338,6 +1379,7 @@ class MainWindow(QWidget):
             and reply.get("pulse_measurement") == PULSE_MEASUREMENT
             and "out2_base_v" in reply
             and "pulse_threshold" in reply
+            and "edge_k" in reply
             and "normalization_factor" in reply
             and "pulse_width_limit" in reply
         )
@@ -1348,12 +1390,13 @@ class MainWindow(QWidget):
             new_connection = previous.get("stream_id") != reply["stream_id"]
             if new_connection or previous.get("profile_revision") != reply["profile_revision"]:
                 self.show_current_settings(reply)
-            if (
-                new_connection
-                or (cmd == "load_settings" and not self.stab_enabled)
-                or self.threshold_input.value() == previous.get("pulse_threshold")
-            ):
-                self.threshold_input.setValue(reply["pulse_threshold"])
+            for field, key in ((self.threshold_input, "pulse_threshold"), (self.edge_k_input, "edge_k")):
+                if (
+                    new_connection
+                    or (cmd == "load_settings" and not self.stab_enabled)
+                    or field.value() == previous.get(key)
+                ):
+                    field.setValue(reply[key])
 
             pi = reply["pi"]
             if new_connection and self.stab_enabled and pi is not None:
@@ -1372,6 +1415,8 @@ class MainWindow(QWidget):
             pending = reply["pending"]
             if not self.stab_enabled and self.threshold_input.value() != reply["pulse_threshold"]:
                 lines.append(f"Threshold on RP: {reply['pulse_threshold']:g} V/sample. Press Load to apply.")
+            if not self.stab_enabled and self.edge_k_input.value() != reply["edge_k"]:
+                lines.append(f"Range scale on RP: {reply['edge_k']:g}. Press Load to apply.")
             worker = self.trigger_worker
             if worker is not None and not self.wave_connected and "pc_ip" in reply:
                 rp_data_ip = reply["pc_ip"]
@@ -1384,7 +1429,7 @@ class MainWindow(QWidget):
                 "second_front_missing": "Second CH1 front not found in the capture.",
                 "second_fall_missing": "Falling edge of the second CH1 pulse not found.",
                 "baseline_window_incomplete": "Need 20 background samples on each side of the second CH1 pulse.",
-                "baseline_crossing_missing": "A second-pulse edge did not reach its background band.",
+                "baseline_crossing_missing": "A second-pulse edge did not meet the background step criterion.",
                 "pulse_width_outlier": f"Pulse width exceeds the limit of {reply['pulse_width_limit']} samples.",
                 "incomplete": "Second CH1 pulse is incomplete.",
                 "invalid": "Second CH1 pulse measurement is invalid.",
@@ -1580,6 +1625,7 @@ class MainWindow(QWidget):
             remote_script=remote_script,
             out2_base_v=self.out2_base_input.value(),
             pulse_threshold=self.threshold_input.value(),
+            edge_k=self.edge_k_input.value(),
         )
         worker.signals.finished.connect(self._on_worker_finished)
         worker.signals.listening.connect(self.start_stab_worker)
@@ -1602,7 +1648,7 @@ class MainWindow(QWidget):
 
         self.stab_worker = StabWorker(
             worker.rp_ip, worker.ssh_user, worker.ssh_pass,
-            worker.remote_launch_command(), worker.pulse_threshold,
+            worker.remote_launch_command(), worker.pulse_threshold, worker.edge_k,
         )
         self.stab_worker.signals.reply.connect(self.on_stab_reply)
         self.stab_worker.signals.finished.connect(self.on_stab_finished)
