@@ -18,13 +18,16 @@ from concurrent.futures import Future
 
 log_messages = deque(maxlen=256)
 
-PULSE_MEASUREMENT = "baseline_area_normalized_v1"
+PULSE_MEASUREMENT = "local_edge_baseline_area_normalized_v3"
 NORMALIZATION_TARGET = 0.140
+MAX_WIDTH_RATIO = 8
 PULSE_EDGE_THRESHOLD = 0.01
 MIN_PULSE_THRESHOLD = 0.000001
 MAX_PULSE_THRESHOLD = 100.0
 PULSE_FRONT_DISTANCE = 100
-BASELINE_OFFSET = 5
+EDGE_SEARCH_SAMPLES = 50
+EDGE_GRADIENT_FRACTION = 0.10
+BASELINE_GAP = 5
 BASELINE_SAMPLES = 20
 DEFAULT_OUT2_BASE_V = 0.5
 last_out2_v = None  # None означает, что OUT2 выключен
@@ -54,59 +57,84 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
-def baseline_runs(samples, baseline, tolerance):
-    near = np.abs(samples.astype(np.float64, copy=False) - baseline) <= tolerance
-    # Начала серий из трёх соседних отсчётов на уровне подложки.
-    return np.flatnonzero(near[:-2] & near[1:-1] & near[2:])
+def edge_extent(outward_gradient):
+    # Две точки со слабым градиентом подряд отделяют фронт от соседних участков.
+    active = outward_gradient >= EDGE_GRADIENT_FRACTION * float(outward_gradient[0])
+    quiet_pairs = np.flatnonzero(~active[:-1] & ~active[1:])
+    if quiet_pairs.size:
+        return int(quiet_pairs[0]) - 1
+    return int(np.flatnonzero(active)[-1])
 
 
-def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD):
+def background_matches(signal, background):
+    background = background.astype(np.float64)
+    center = np.median(background)
+    sigma = np.std(background, ddof=1)
+    return np.flatnonzero(np.abs(signal.astype(np.float64) - center) <= 12*sigma)
+
+
+def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0):
     x = np.asarray(ch1, dtype=np.float32)
     if x.size < 3 or not np.isfinite(x).all():
-        return None, "invalid"
+        return None, "invalid", None
 
     gradient = np.gradient(x)
     fronts = find_gradient_peaks(gradient, threshold, PULSE_FRONT_DISTANCE)
     if fronts.size < 2:
-        return None, "second_front_missing"
+        return None, "second_front_missing", None
 
     front = int(fronts[1])
     limit = int(fronts[2]) if fronts.size > 2 else x.size
     falls = find_gradient_peaks(-gradient, threshold, 1)
     second_falls = falls[(front < falls) & (falls < limit)]
     if not second_falls.size:
-        return None, "second_fall_missing"
+        return None, "second_fall_missing", None
 
     fall = int(second_falls[0])
-    bg_start = fall + BASELINE_OFFSET
-    bg_stop = bg_start + BASELINE_SAMPLES
-    if bg_stop > limit:
-        return None, "baseline_window_incomplete"
+    edge_distance = fall - front
+    if max_width and edge_distance > max_width:
+        return None, "pulse_width_outlier", edge_distance
 
-    background = x[bg_start:bg_stop].astype(np.float64)
-    baseline = float(np.median(background))
-    sigma = 1.4826 * float(np.median(np.abs(background - baseline)))
-    if sigma == 0.0:
-        sigma = float(np.std(background))
-    tolerance = 3.0 * sigma
+    left_limit = max(0, front - EDGE_SEARCH_SAMPLES)
+    right_limit = min(limit, fall + EDGE_SEARCH_SAMPLES + 1)
+    rise_gradient = gradient[left_limit:front + 1][::-1]
+    fall_gradient = -gradient[fall:right_limit]
+    # Градиент задаёт предварительные границы для выбора фоновых окон.
+    leading = front - edge_extent(rise_gradient)
+    trailing = fall + edge_extent(fall_gradient)
 
-    # Ищем ближайший устойчивый фон слева и справа от второго импульса.
     previous_falls = falls[(fronts[0] < falls) & (falls < front)]
-    left_limit = int(previous_falls[0]) + 1 if previous_falls.size else int(fronts[0]) + 1
-    before = baseline_runs(x[left_limit:front + 1], baseline, tolerance)
-    after = baseline_runs(x[fall:limit], baseline, tolerance)
-    if not before.size or not after.size:
-        return None, "baseline_not_reached"
+    previous_edge = int(previous_falls[0]) if previous_falls.size else int(fronts[0])
+    left_bg_stop = leading - BASELINE_GAP
+    left_bg_start = left_bg_stop - BASELINE_SAMPLES
+    right_bg_start = trailing + 1 + BASELINE_GAP
+    right_bg_stop = right_bg_start + BASELINE_SAMPLES
+    if left_bg_start <= previous_edge or right_bg_stop > limit:
+        return None, "baseline_window_incomplete", None
 
-    start = left_limit + int(before[-1]) + 3
-    stop = fall + int(after[0])
+    left_matches = background_matches(x[left_limit:front + 1], x[left_bg_start:left_bg_stop])
+    right_matches = background_matches(x[fall:right_limit], x[right_bg_start:right_bg_stop])
+    if not left_matches.size or not right_matches.size:
+        return None, "baseline_crossing_missing", None
+
+    # Берём ближайшее к фронту попадание слева и ближайшее к спаду справа.
+    start = left_limit + int(left_matches[-1])
+    stop = fall + int(right_matches[0]) + 1
     width = stop - start
     if width <= 0:
-        return None, "incomplete"
-    area = float(x[start:stop].sum(dtype=np.float64)) - baseline * width
+        return None, "incomplete", None
+    if max_width and width > max_width:
+        return None, "pulse_width_outlier", width
+    # Подложку оцениваем отдельно, после найденного конца импульса.
+    baseline_start = stop + BASELINE_GAP
+    baseline_stop = baseline_start + BASELINE_SAMPLES
+    if baseline_stop > limit:
+        return None, "baseline_window_incomplete", width
+    baseline = float(np.median(x[baseline_start:baseline_stop].astype(np.float64)))
+    area = float(x[start:stop].sum(dtype=np.float64)) - width * baseline
     if not np.isfinite(area):
-        return None, "invalid"
-    return area, "valid"
+        return None, "invalid", None
+    return area, "valid", width
 
 
 def log_message(message):
@@ -148,9 +176,9 @@ N = 16384
 
 buffer = queue.Queue(maxsize=1)
 requests = queue.Queue()
-# Заголовок содержит настройки измерения и коэффициент нормировки этого кадра.
-FRAME_HEADER = struct.Struct("!4sQIBBBdd")
-FRAME_MAGIC = b"PSN3"
+# Заголовок содержит настройки измерения, нормировку и предел ширины этого кадра.
+FRAME_HEADER = struct.Struct("!4sQIBBBddH")
+FRAME_MAGIC = b"PSN6"
 FRAME_DTYPE = np.dtype("<f4")
 STREAM_ID = time.time_ns()
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
@@ -181,6 +209,7 @@ capture_phase = "starting"
 pulse_state = "waiting"
 normalization_pending = False
 normalization_factor = None
+normalization_width_ticks = None
 stab_settings = None  # None означает, что ПИ выключен
 stab_run = 0          # номер запуска, чтобы сбрасывать интегратор
 
@@ -332,9 +361,16 @@ def apply_settings(capture, base_v, threshold):
     profile_revision += 1
 
 
+def pulse_width_limit(dec):
+    if normalization_width_ticks is None:
+        return 0
+    # Длительность хранится в тактах АЦП, поэтому предел учитывает смену dec.
+    return min(N, (MAX_WIDTH_RATIO * normalization_width_ticks + dec - 1) // dec)
+
+
 def control_command(request):
     global stab_settings, stab_run, last_out2_v, pending_settings, pulse_state, last_pi
-    global normalization_pending, normalization_factor
+    global normalization_pending, normalization_factor, normalization_width_ticks
 
     if not isinstance(request, dict):
         raise ValueError("Expected a JSON object.")
@@ -364,6 +400,7 @@ def control_command(request):
                 apply_settings(capture_settings, out2_base_v, threshold)
                 log_message(f"[RP] Threshold set during connection: {pulse_threshold:g} V/sample.")
             normalization_factor = None
+            normalization_width_ticks = None
             normalization_pending = True
             pulse_state = "waiting"
     elif cmd == "start_stab":
@@ -416,6 +453,7 @@ def control_command(request):
         "out2_base_v": out2_base_v,
         "pulse_threshold": pulse_threshold,
         "normalization_factor": normalization_factor,
+        "pulse_width_limit": pulse_width_limit(capture_settings["dec"]),
         "capture_phase": capture_phase,
         "pulse_state": pulse_state,
         "pulse_measurement": PULSE_MEASUREMENT,
@@ -508,7 +546,7 @@ def wait_for_capture(revision, ready):
 
 def acquisition():
     global last_out2_v, capture_phase, pulse_state
-    global normalization_pending, normalization_factor
+    global normalization_pending, normalization_factor, normalization_width_ticks
 
     channel_map = {
         "CH1": (rp.RP_CH_1,),
@@ -572,21 +610,31 @@ def acquisition():
             samples.append(adc_buffer)
 
         pulse_level = None
+        previous_pulse_state = pulse_state
         pulse_state = "no_ch1"
         threshold = pulse_threshold
+        max_width = pulse_width_limit(settings["dec"])
         if rp.RP_CH_1 in channels:
             ch1 = samples[channels.index(rp.RP_CH_1)]
-            area, pulse_state = measure_second_pulse_area(ch1, threshold=threshold)
+            area, pulse_state, width = measure_second_pulse_area(ch1, threshold=threshold, max_width=max_width)
             if area is not None:
                 if normalization_pending and area > 0.0:
                     normalization_factor = NORMALIZATION_TARGET / area
+                    normalization_width_ticks = width * settings["dec"]
+                    max_width = pulse_width_limit(settings["dec"])
                     normalization_pending = False
                     log_message(
                         f"[RP] Pulse area normalized to {NORMALIZATION_TARGET:.3f}. "
-                        f"Reference area = {area:.8g}."
+                        f"Reference area = {area:.8g}, width = {width} samples."
                     )
                 if normalization_factor is not None:
                     pulse_level = area * normalization_factor
+            elif pulse_state != previous_pulse_state:
+                if pulse_state == "pulse_width_outlier":
+                    log_message(
+                        f"[RP] Frame {frame_number} skipped: pulse width candidate {width} samples "
+                        f"exceeds limit {max_width}."
+                    )
 
         if stab_settings is not None and pulse_level is not None:
             target, kp, ki = stab_settings
@@ -621,7 +669,7 @@ def acquisition():
             header = FRAME_HEADER.pack(
                 FRAME_MAGIC, STREAM_ID, revision, CHANNEL_MODES.index(settings["channels"]),
                 GAIN_MODES.index(settings["mode_ch1"]), GAIN_MODES.index(settings["mode_ch2"]),
-                threshold, factor,
+                threshold, factor, max_width,
             )
             frame = header + b"".join(
                 channel.astype(FRAME_DTYPE, copy=False).tobytes() for channel in samples

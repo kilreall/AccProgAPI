@@ -39,12 +39,14 @@ from PyQt5.QtWidgets import (
 )
 
 
-PULSE_MEASUREMENT = "baseline_area_normalized_v1"
+PULSE_MEASUREMENT = "local_edge_baseline_area_normalized_v3"
 PULSE_EDGE_THRESHOLD = 0.01
 MIN_PULSE_THRESHOLD = 0.000001
 MAX_PULSE_THRESHOLD = 100.0
 PULSE_FRONT_DISTANCE = 100
-BASELINE_OFFSET = 5
+EDGE_SEARCH_SAMPLES = 50
+EDGE_GRADIENT_FRACTION = 0.10
+BASELINE_GAP = 5
 BASELINE_SAMPLES = 20
 
 
@@ -72,67 +74,92 @@ def find_gradient_peaks(gradient, threshold, min_distance):
     return peaks[keep]
 
 
-def baseline_runs(samples, baseline, tolerance):
-    near = np.abs(samples.astype(np.float64, copy=False) - baseline) <= tolerance
-    # Начала серий из трёх соседних отсчётов на уровне подложки.
-    return np.flatnonzero(near[:-2] & near[1:-1] & near[2:])
+def edge_extent(outward_gradient):
+    # Две точки со слабым градиентом подряд отделяют фронт от соседних участков.
+    active = outward_gradient >= EDGE_GRADIENT_FRACTION * float(outward_gradient[0])
+    quiet_pairs = np.flatnonzero(~active[:-1] & ~active[1:])
+    if quiet_pairs.size:
+        return int(quiet_pairs[0]) - 1
+    return int(np.flatnonzero(active)[-1])
 
 
-def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD):
+def background_matches(signal, background):
+    background = background.astype(np.float64)
+    center = np.median(background)
+    sigma = np.std(background, ddof=1)
+    return np.flatnonzero(np.abs(signal.astype(np.float64) - center) <= 12*sigma)
+
+
+def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0):
     x = np.asarray(ch1, dtype=np.float32)
     if x.size < 3 or not np.isfinite(x).all():
-        return None, "invalid"
+        return None, "invalid", None, None
 
     gradient = np.gradient(x)
     fronts = find_gradient_peaks(gradient, threshold, PULSE_FRONT_DISTANCE)
     if fronts.size < 2:
-        return None, "second_front_missing"
+        return None, "second_front_missing", None, None
 
     front = int(fronts[1])
     limit = int(fronts[2]) if fronts.size > 2 else x.size
     falls = find_gradient_peaks(-gradient, threshold, 1)
     second_falls = falls[(front < falls) & (falls < limit)]
     if not second_falls.size:
-        return None, "second_fall_missing"
+        return None, "second_fall_missing", None, None
 
     fall = int(second_falls[0])
-    bg_start = fall + BASELINE_OFFSET
-    bg_stop = bg_start + BASELINE_SAMPLES
-    if bg_stop > limit:
-        return None, "baseline_window_incomplete"
+    edge_distance = fall - front
+    if max_width and edge_distance > max_width:
+        return None, "pulse_width_outlier", edge_distance, None
 
-    background = x[bg_start:bg_stop].astype(np.float64)
-    baseline = float(np.median(background))
-    sigma = 1.4826 * float(np.median(np.abs(background - baseline)))
-    if sigma == 0.0:
-        sigma = float(np.std(background))
-    tolerance = 3.0 * sigma
+    left_limit = max(0, front - EDGE_SEARCH_SAMPLES)
+    right_limit = min(limit, fall + EDGE_SEARCH_SAMPLES + 1)
+    rise_gradient = gradient[left_limit:front + 1][::-1]
+    fall_gradient = -gradient[fall:right_limit]
+    # Градиент задаёт предварительные границы для выбора фоновых окон.
+    leading = front - edge_extent(rise_gradient)
+    trailing = fall + edge_extent(fall_gradient)
 
-    # Ищем ближайший устойчивый фон слева и справа от второго импульса.
     previous_falls = falls[(fronts[0] < falls) & (falls < front)]
-    left_limit = int(previous_falls[0]) + 1 if previous_falls.size else int(fronts[0]) + 1
-    before = baseline_runs(x[left_limit:front + 1], baseline, tolerance)
-    after = baseline_runs(x[fall:limit], baseline, tolerance)
-    if not before.size or not after.size:
-        return None, "baseline_not_reached"
+    previous_edge = int(previous_falls[0]) if previous_falls.size else int(fronts[0])
+    left_bg_stop = leading - BASELINE_GAP
+    left_bg_start = left_bg_stop - BASELINE_SAMPLES
+    right_bg_start = trailing + 1 + BASELINE_GAP
+    right_bg_stop = right_bg_start + BASELINE_SAMPLES
+    if left_bg_start <= previous_edge or right_bg_stop > limit:
+        return None, "baseline_window_incomplete", None, None
 
-    start = left_limit + int(before[-1]) + 3
-    stop = fall + int(after[0])
+    left_matches = background_matches(x[left_limit:front + 1], x[left_bg_start:left_bg_stop])
+    right_matches = background_matches(x[fall:right_limit], x[right_bg_start:right_bg_stop])
+    if not left_matches.size or not right_matches.size:
+        return None, "baseline_crossing_missing", None, None
+
+    # Берём ближайшее к фронту попадание слева и ближайшее к спаду справа.
+    start = left_limit + int(left_matches[-1])
+    stop = fall + int(right_matches[0]) + 1
     width = stop - start
     if width <= 0:
-        return None, "incomplete"
-    area = float(x[start:stop].sum(dtype=np.float64)) - baseline * width
+        return None, "incomplete", None, None
+    if max_width and width > max_width:
+        return None, "pulse_width_outlier", width, None
+    # Подложку оцениваем отдельно, после найденного конца импульса.
+    baseline_start = stop + BASELINE_GAP
+    baseline_stop = baseline_start + BASELINE_SAMPLES
+    if baseline_stop > limit:
+        return None, "baseline_window_incomplete", width, None
+    baseline = float(np.median(x[baseline_start:baseline_stop].astype(np.float64)))
+    area = float(x[start:stop].sum(dtype=np.float64)) - width * baseline
     if not np.isfinite(area):
-        return None, "invalid"
-    return area, "valid"
+        return None, "invalid", None, None
+    return area, "valid", width, (start, stop)
 
 
 pg.setConfigOption("background", "w")
 pg.setConfigOption("foreground", "k")
 
 N = 16384
-FRAME_HEADER = struct.Struct("!4sQIBBBdd")
-FRAME_MAGIC = b"PSN3"
+FRAME_HEADER = struct.Struct("!4sQIBBBddH")
+FRAME_MAGIC = b"PSN6"
 FRAME_DTYPE = np.dtype("<f4")
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
 GAIN_MODES = ("LV", "HV")
@@ -561,7 +588,7 @@ class StabWorker(QRunnable):
 class TriggerWorkerSignals(QObject):
     finished = pyqtSignal()
     listening = pyqtSignal()
-    data = pyqtSignal(object, object, object)
+    data = pyqtSignal(object, object, object, object, object)
     connected = pyqtSignal(bool)
     protocol_error = pyqtSignal(str)
     save_error = pyqtSignal(str)
@@ -651,12 +678,13 @@ class TriggerWorker(QRunnable):
             while self._is_running and len(buffer) >= FRAME_HEADER.size:
                 (
                     magic, stream_id, revision, channel_code, gain1, gain2,
-                    threshold, normalization_factor,
+                    threshold, normalization_factor, max_width,
                 ) = FRAME_HEADER.unpack_from(buffer)
                 if (
                     magic != FRAME_MAGIC or channel_code >= len(CHANNEL_MODES)
                     or gain1 >= len(GAIN_MODES) or gain2 >= len(GAIN_MODES)
                     or not MIN_PULSE_THRESHOLD <= threshold <= MAX_PULSE_THRESHOLD
+                    or max_width > N
                 ):
                     self._is_running = False
                     message = RP_VERSION_ERROR if magic != FRAME_MAGIC else "RP sent an invalid frame header."
@@ -676,15 +704,19 @@ class TriggerWorker(QRunnable):
                 stream = (stream_id, revision, channels, mode_ch1, mode_ch2)
                 self.record_packet(packet, stream)
                 level = None
-                if channels != "CH2" and np.isfinite(normalization_factor) and normalization_factor > 0.0:
-                    area, _ = measure_second_pulse_area(packet[:N], threshold=threshold)
-                    if area is not None:
+                width = None
+                pulse_bounds = None
+                if channels != "CH2":
+                    area, pulse_state, candidate_width, pulse_bounds = measure_second_pulse_area(
+                        packet[:N], threshold=threshold, max_width=max_width,
+                    )
+                    if pulse_state != "pulse_width_outlier":
+                        width = candidate_width
+                    if area is not None and np.isfinite(normalization_factor) and normalization_factor > 0.0:
                         level = area * normalization_factor
 
-                if dual_channel:
-                    self.signals.data.emit((packet[:N], packet[N:]), level, stream)
-                else:
-                    self.signals.data.emit(packet, level, stream)
+                waveform = (packet[:N], packet[N:]) if dual_channel else packet
+                self.signals.data.emit(waveform, level, width, pulse_bounds, stream)
 
     def cleanup(self):
         if self.conn is not None:
@@ -893,7 +925,7 @@ class MainWindow(QWidget):
         self.trigger_worker = None
         self.last_frame_time = None
         self.frame_counter = 0
-        self.pulse_area_history = deque(maxlen=200)
+        self.pulse_history = deque(maxlen=200)
         self.wave_connected = False
         self.disconnect_pending = False
 
@@ -1009,9 +1041,15 @@ class MainWindow(QWidget):
         self.plot_widget_ch1 = pg.PlotWidget()
         self.plot_widget_ch1.setTitle("CH1")
         self.plot_widget_ch1.showGrid(x=True, y=True)
-        self.plot1 = self.plot_widget_ch1.plot(
-            pen=pg.mkPen(color="b", width=1), name="CH1"
+        ch1_pen = pg.mkPen(color="b", width=1)
+        self.plot1 = self.plot_widget_ch1.plot(pen=ch1_pen, name="CH1")
+        self.plot1_tail = self.plot_widget_ch1.plot(pen=ch1_pen)
+        pulse_color = (255, 140, 0)
+        self.pulse_curve = self.plot_widget_ch1.plot(
+            pen=pg.mkPen(color=pulse_color, width=1),
+            symbolSize=3, symbolPen=None, symbolBrush=pulse_color,
         )
+        self.pulse_curve.setZValue(1)
 
         self.plot_widget_ch2 = pg.PlotWidget()
         self.plot_widget_ch2.setTitle("CH2")
@@ -1099,10 +1137,24 @@ class MainWindow(QWidget):
             symbolPen=pg.mkPen(color="w", width=1),
         )
 
+        self.plot_widget_width = pg.PlotWidget()
+        self.plot_widget_width.setFixedHeight(110)
+        self.plot_widget_width.setLabel("bottom", "Frame")
+        self.plot_widget_width.setLabel("left", "Width (samples)")
+        self.plot_widget_width.showGrid(x=True, y=True, alpha=0.25)
+        self.plot_widget_width.setXLink(self.plot_widget_area)
+        self.width_curve = self.plot_widget_width.plot(
+            pen=pg.mkPen(color="#a05a00", width=1.5),
+            symbol="o",
+            symbolSize=5,
+            symbolBrush="#a05a00",
+            symbolPen=None,
+        )
+
         self.clear_area_button = QPushButton("Clear")
-        self.clear_area_button.clicked.connect(self.clear_area_plot)
+        self.clear_area_button.clicked.connect(self.clear_pulse_plots)
         area_row = QHBoxLayout()
-        area_row.addWidget(QLabel("Second pulse level"))
+        area_row.addWidget(QLabel("Second pulse level and width"))
         area_row.addStretch()
         area_row.addWidget(self.clear_area_button)
 
@@ -1118,6 +1170,7 @@ class MainWindow(QWidget):
         right_layout.addWidget(self.plot_widget_ch2, 1)
         right_layout.addLayout(area_row)
         right_layout.addWidget(self.plot_widget_area)
+        right_layout.addWidget(self.plot_widget_width)
         right_layout.addWidget(QLabel("Red Pitaya log"))
         right_layout.addWidget(self.rp_log)
 
@@ -1286,6 +1339,7 @@ class MainWindow(QWidget):
             and "out2_base_v" in reply
             and "pulse_threshold" in reply
             and "normalization_factor" in reply
+            and "pulse_width_limit" in reply
         )
         if self.stab_ready:
             previous = self.current_profile or {}
@@ -1329,8 +1383,9 @@ class MainWindow(QWidget):
             pulse_errors = {
                 "second_front_missing": "Second CH1 front not found in the capture.",
                 "second_fall_missing": "Falling edge of the second CH1 pulse not found.",
-                "baseline_window_incomplete": "Need 20 background samples from five samples after the falling edge.",
-                "baseline_not_reached": "Stable background not found on both sides of the second CH1 pulse.",
+                "baseline_window_incomplete": "Need 20 background samples on each side of the second CH1 pulse.",
+                "baseline_crossing_missing": "A second-pulse edge did not reach its background band.",
+                "pulse_width_outlier": f"Pulse width exceeds the limit of {reply['pulse_width_limit']} samples.",
                 "incomplete": "Second CH1 pulse is incomplete.",
                 "invalid": "Second CH1 pulse measurement is invalid.",
             }
@@ -1504,7 +1559,7 @@ class MainWindow(QWidget):
         self.control_error = ""
         self.connection_error = ""
         self.rp_log.clear()
-        self.clear_area_plot()
+        self.clear_pulse_plots()
         self.frame_counter = 0
         self.last_frame_time = None
         self.wave_connected = False
@@ -1610,18 +1665,20 @@ class MainWindow(QWidget):
         self.update_connection_button()
 
     @pyqtSlot()
-    def clear_area_plot(self):
-        self.pulse_area_history.clear()
+    def clear_pulse_plots(self):
+        self.pulse_history.clear()
         self.area_curve.setData([], [])
+        self.width_curve.setData([], [])
         self.plot_widget_area.enableAutoRange()
 
-    def update_area_plot(self, frame, area):
-        self.pulse_area_history.append((frame, np.nan if area is None else area))
-        frames, areas = np.asarray(self.pulse_area_history, dtype=float).T
+    def update_pulse_plots(self, frame, area, width):
+        self.pulse_history.append((frame, np.nan if area is None else area, np.nan if width is None else width))
+        frames, areas, widths = np.asarray(self.pulse_history, dtype=float).T
 
         # История и уставка остаются в вольтах. Масштаб в мВ нужен только графику.
         levels_mv = areas * 1000.0
         self.area_curve.setData(frames, levels_mv, connect="finite")
+        self.width_curve.setData(frames, widths, connect="finite")
 
         valid = levels_mv[np.isfinite(levels_mv)]
         if valid.size:
@@ -1629,8 +1686,8 @@ class MainWindow(QWidget):
             margin = max(0.01, 0.1 * (high - low))
             self.plot_widget_area.setYRange(low - margin, high + margin, padding=0)
 
-    @pyqtSlot(object, object, object)
-    def update_plot_trigger(self, data, area, stream):
+    @pyqtSlot(object, object, object, object, object)
+    def update_plot_trigger(self, data, area, width, pulse_bounds, stream):
         if not self.wave_connected or self.disconnect_pending:
             return
 
@@ -1640,6 +1697,8 @@ class MainWindow(QWidget):
             return
         if stream != self.plot_stream:
             self.plot1.setData([])
+            self.plot1_tail.setData([])
+            self.pulse_curve.setData([])
             self.plot2.setData([])
             self.last_frame_time = None
             self.plot_stream = stream
@@ -1653,17 +1712,30 @@ class MainWindow(QWidget):
             print(f"Frame {self.frame_counter}: {dt:.3f} ms")
 
         self.last_frame_time = now
-        self.update_area_plot(self.frame_counter, area)
+        self.update_pulse_plots(self.frame_counter, area, width)
         self.frame_counter += 1
 
         if channels == "CH1+CH2":
             ch1, ch2 = data
-            self.plot1.setData(ch1)
             self.plot2.setData(ch2)
         elif channels == "CH1":
-            self.plot1.setData(data)
+            ch1 = data
         else:
             self.plot2.setData(data)
+            return
+
+        if pulse_bounds is None:
+            self.plot1.setData(ch1)
+            self.pulse_curve.setData([])
+            self.plot1_tail.setData([])
+        else:
+            start, stop = pulse_bounds
+            # Соседние участки сходятся в граничных отсчётах, чтобы линия не прерывалась.
+            self.plot1.setData(ch1[:start + 1])
+            self.pulse_curve.setData(
+                np.arange(start, stop), ch1[start:stop], symbol="o" if stop - start == 1 else None,
+            )
+            self.plot1_tail.setData(np.arange(stop - 1, ch1.size), ch1[stop - 1:])
 
 
 if __name__ == "__main__":
