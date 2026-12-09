@@ -19,6 +19,7 @@ import rp
 
 N = 16384
 DEFAULT_BORDERS = (0, N - 1)
+DEFAULT_RESERVE = 0
 NORMALIZATION_TARGET = 0.140
 MAX_WIDTH_RATIO = 8
 PULSE_EDGE_THRESHOLD = 0.05
@@ -29,9 +30,9 @@ PULSE_START_SKIP = 100
 BASELINE_GAP = 5
 BASELINE_SAMPLES = 20
 DEFAULT_OUT2_BASE_V = 0.5
-TELEMETRY_FORMAT = "pulse_level_tcp_v3"
+TELEMETRY_FORMAT = "pulse_level_tcp_v4"
 TELEMETRY_PACKET = struct.Struct("!4sQd")
-TELEMETRY_MAGIC = b"PSL3"
+TELEMETRY_MAGIC = b"PSL4"
 STREAM_ID = time.time_ns()
 DATA_PORT = 5000
 CONTROL_PORT = 5001
@@ -46,6 +47,7 @@ capture_phase = "starting"
 pulse_state = "waiting"
 pulse_threshold = PULSE_EDGE_THRESHOLD
 pulse_borders = DEFAULT_BORDERS
+pulse_reserve = DEFAULT_RESERVE
 normalization_pending = True
 normalization_factor = None
 normalization_width_ticks = None
@@ -92,7 +94,7 @@ DEC_MAP = {
 }
 
 
-def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0, borders=None):
+def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0, borders=None, reserve=DEFAULT_RESERVE):
     x = np.asarray(ch1, dtype=np.float32)
     offset = 0
     if borders is not None:
@@ -130,9 +132,9 @@ def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0, 
     if stop_index == falls.size:
         detail = f"No downward crossing after start={offset + start} at Threshold={threshold:g}."
         return None, "second_fall_missing", None, detail
-    # Добавляем по одному отсчёту к окну с обеих сторон.
-    start -= 1
-    stop = int(falls[stop_index]) + 1
+    # Сохраняем один крайний отсчёт и добавляем Reserve в пределах Borders.
+    start = max(0, start - 1 - reserve)
+    stop = min(x.size, int(falls[stop_index]) + 1 + reserve)
     width = stop - start
     if max_width and width > max_width:
         return None, "pulse_width_outlier", width, f"Final width {width} samples exceeds limit {max_width}."
@@ -219,6 +221,12 @@ def read_pulse_borders(value):
     return first, last
 
 
+def read_pulse_reserve(value):
+    if type(value) is not int or not 0 <= value < N:
+        raise ValueError(f"Reserve must be an integer from 0 to {N - 1} samples.")
+    return value
+
+
 def configure_acquisition(settings):
     check_rp(rp.rp_AcqSetGain(rp.RP_CH_1, MODE_MAP[settings["mode_ch1"]]), "Усиление CH1")
     check_rp(rp.rp_AcqSetGain(rp.RP_CH_2, MODE_MAP[settings["mode_ch2"]]), "Усиление CH2")
@@ -233,8 +241,8 @@ class AcquisitionError(RuntimeError):
     pass
 
 
-def apply_settings(capture, threshold, borders):
-    global capture_settings, capture_revision, pulse_threshold, pulse_borders, pulse_state
+def apply_settings(capture, threshold, borders, reserve):
+    global capture_settings, capture_revision, pulse_threshold, pulse_borders, pulse_reserve, pulse_state
 
     if capture != capture_settings:
         capture_revision += 1
@@ -250,6 +258,7 @@ def apply_settings(capture, threshold, borders):
         capture_settings = capture
     pulse_threshold = threshold
     pulse_borders = borders
+    pulse_reserve = reserve
     pulse_state = "waiting"
 
 
@@ -288,11 +297,15 @@ def control_command(request):
         capture = read_capture_settings(request["capture"])
         threshold = read_pulse_threshold(request["pulse_threshold"])
         borders = read_pulse_borders(request["pulse_borders"])
+        reserve = read_pulse_reserve(request.get("pulse_reserve", pulse_reserve))
         if stab_settings is None:
-            apply_settings(capture, threshold, borders)
+            apply_settings(capture, threshold, borders, reserve)
             pending_settings = None
         else:
-            pending_settings = {"capture": capture, "pulse_threshold": threshold, "pulse_borders": borders}
+            pending_settings = {
+                "capture": capture, "pulse_threshold": threshold, "pulse_borders": borders,
+                "pulse_reserve": reserve,
+            }
     elif cmd == "set_out2_base":
         set_out2_base(request["out2_base_v"])
     elif cmd == "set_stream":
@@ -311,7 +324,8 @@ def control_command(request):
             raise ValueError("Waiting for a positive second-pulse area to normalize.")
 
         if pending_settings is not None:
-            apply_settings(pending_settings["capture"], pending_settings["pulse_threshold"], pending_settings["pulse_borders"])
+            apply_settings(pending_settings["capture"], pending_settings["pulse_threshold"],
+                           pending_settings["pulse_borders"], pending_settings["pulse_reserve"])
             pending_settings = None
 
         integral = out2_base_v
@@ -343,6 +357,7 @@ def control_command(request):
         "capture": capture_settings,
         "pulse_threshold": pulse_threshold,
         "pulse_borders": pulse_borders,
+        "pulse_reserve": pulse_reserve,
         "normalization_factor": normalization_factor,
         "pending": pending_settings,
         "pi": last_pi,
@@ -451,6 +466,7 @@ def measure_pulse_level(ch1, dec):
 
     area, state, width, _ = measure_second_pulse_area(
         ch1, threshold=pulse_threshold, max_width=pulse_width_limit(dec), borders=pulse_borders,
+        reserve=pulse_reserve,
     )
     if area is None:
         return None, state
@@ -547,7 +563,7 @@ def stop_on_signal(signum, frame):
 
 
 def main():
-    global capture_settings, pulse_threshold, pulse_borders, out2_base_v, last_out2_v, pc_ip, integral
+    global capture_settings, pulse_threshold, pulse_borders, pulse_reserve, out2_base_v, last_out2_v, pc_ip, integral
 
     parser = argparse.ArgumentParser(description="Red Pitaya power stabilizer")
     parser.add_argument("--pc-ip", type=IPv4Address)
@@ -561,6 +577,7 @@ def main():
         "--pulse-threshold", type=float, default=PULSE_EDGE_THRESHOLD, help="Threshold level for normalized CH1.",
     )
     parser.add_argument("--borders", type=int, nargs=2, default=DEFAULT_BORDERS, metavar=("FIRST", "LAST"))
+    parser.add_argument("--pulse-reserve", type=int, default=DEFAULT_RESERVE)
     parser.add_argument("--out2-base-v", type=float, default=DEFAULT_OUT2_BASE_V)
     args = parser.parse_args()
 
@@ -568,6 +585,7 @@ def main():
     capture_settings = read_capture_settings(vars(args))
     pulse_threshold = read_pulse_threshold(args.pulse_threshold)
     pulse_borders = read_pulse_borders(args.borders)
+    pulse_reserve = read_pulse_reserve(args.pulse_reserve)
     out2_base_v = read_out2_base(args.out2_base_v)
     integral = out2_base_v
 

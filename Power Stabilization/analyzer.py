@@ -18,7 +18,7 @@ def load_channel(filename, key="data"):
         return data.astype(np.int32) * q
     
 # data
-codes = load_channel(r"Power Stabilization\test_CH1_q0_LV.npz")
+codes = load_channel(r"Power Stabilization\CH1_q0_LV_1_hour.npz")
 data = codes #/ 8191.0*1
 data = data[:13680] # cut при необходимости
 print(f"data shape = {data.shape}")  # например, (100, 16384)
@@ -223,6 +223,6 @@ plt.legend()
 # ax.legend()
 # fig.tight_layout()
 
-print(np.mean(i23/impulse_3)*100)
+print(f"(1-3)/2 = {np.mean(i23/impulse_3)*100} %")
 
 plt.show()

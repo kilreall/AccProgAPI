@@ -30,14 +30,15 @@ REMOTE_SCRIPT = f"/root/{SCRIPT_NAME}"
 SETTINGS_NAME = "rp_acq_settings.json"
 DATA_PORT = 5000
 CONTROL_PORT = 5001
-TELEMETRY_FORMAT = "pulse_level_tcp_v3"
+TELEMETRY_FORMAT = "pulse_level_tcp_v4"
 TELEMETRY_PACKET = struct.Struct("!4sQd")
-TELEMETRY_MAGIC = b"PSL3"
+TELEMETRY_MAGIC = b"PSL4"
 DECIMATIONS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 TRIGGER_SOURCES = ("CHA_PE", "CHA_NE", "CHB_PE", "CHB_NE")
 GAIN_MODES = ("LV", "HV")
 N = 16384
 DEFAULT_BORDERS = (0, N - 1)
+DEFAULT_RESERVE = 0
 NORMALIZATION_PEAK_SAMPLES = 5
 MIN_PULSE_THRESHOLD = 0.000005
 MAX_PULSE_THRESHOLD = 500.0
@@ -45,6 +46,7 @@ WAITING_FOR_PULSE = "Waiting for a valid second CH1 pulse…"
 DEFAULT_ACQ = {
     "dec": 256, "trig_src": "CHB_PE", "trig_lvl": 1.0, "trig_dly": -6800,
     "mode_ch1": "LV", "mode_ch2": "HV", "pulse_threshold": 0.05, "pulse_borders": DEFAULT_BORDERS,
+    "pulse_reserve": DEFAULT_RESERVE,
 }
 
 
@@ -85,6 +87,9 @@ def normalize_settings(data):
     if not 0 <= first <= last < N or last - first + 1 < NORMALIZATION_PEAK_SAMPLES:
         raise ValueError(f"Borders must select at least {NORMALIZATION_PEAK_SAMPLES} samples from 0 to {N - 1}.")
     settings["pulse_borders"] = (first, last)
+    reserve = settings["pulse_reserve"]
+    if type(reserve) is not int or not 0 <= reserve < N:
+        raise ValueError(f"Reserve must be an integer from 0 to {N - 1} samples.")
     return settings
 
 
@@ -495,6 +500,11 @@ class AcquisitionDialog(QDialog):
         self.pulse_threshold = voltage_input(MIN_PULSE_THRESHOLD, MAX_PULSE_THRESHOLD, 6, step=0.005)
         self.pulse_threshold.setToolTip("CH1 level after division by the median of the five largest samples within Borders.")
         self.pulse_threshold.setFixedWidth(max(90, self.pulse_threshold.sizeHint().width()))
+        self.pulse_reserve = QSpinBox()
+        self.pulse_reserve.setRange(0, N - 1)
+        self.pulse_reserve.setValue(DEFAULT_RESERVE)
+        self.pulse_reserve.setFixedWidth(max(62, self.pulse_reserve.sizeHint().width()))
+        self.pulse_reserve.setToolTip("Extra samples on each side of the pulse window, within Borders.")
 
         fields = QFormLayout()
         fields.addRow("Decimation", self.dec)
@@ -505,6 +515,7 @@ class AcquisitionDialog(QDialog):
         fields.addRow("Trigger delay (samples)", self.trig_dly)
         fields.addRow("Borders", borders_row)
         fields.addRow("Threshold (normalized)", self.pulse_threshold)
+        fields.addRow("Reserve (samples)", self.pulse_reserve)
         self.load_button = QPushButton("Load")
         self.load_button.clicked.connect(self._load)
         close_button = QPushButton("Close")
@@ -532,6 +543,7 @@ class AcquisitionDialog(QDialog):
         self.trig_lvl.setValue(settings["trig_lvl"])
         self.trig_dly.setValue(settings["trig_dly"])
         self.pulse_threshold.setValue(settings["pulse_threshold"])
+        self.pulse_reserve.setValue(settings["pulse_reserve"])
         for field, index in zip(self.border_inputs, settings["pulse_borders"]):
             field.setValue(index)
 
@@ -542,6 +554,7 @@ class AcquisitionDialog(QDialog):
             "trig_lvl": self.trig_lvl.value(), "trig_dly": self.trig_dly.value(),
             "pulse_threshold": self.pulse_threshold.value(),
             "pulse_borders": tuple(field.value() for field in self.border_inputs),
+            "pulse_reserve": self.pulse_reserve.value(),
         })
 
 
@@ -745,6 +758,7 @@ class MainWindow(QWidget):
         self.remote_acq = {
             **profile["capture"], "pulse_threshold": profile["pulse_threshold"],
             "pulse_borders": profile["pulse_borders"],
+            "pulse_reserve": profile["pulse_reserve"],
         }
 
     def _reply(self, cmd, reply):
@@ -882,7 +896,9 @@ class MainWindow(QWidget):
             capture = settings.copy()
             threshold = capture.pop("pulse_threshold")
             borders = capture.pop("pulse_borders")
-            self.worker.send("load_settings", capture=capture, pulse_threshold=threshold, pulse_borders=borders)
+            reserve = capture.pop("pulse_reserve")
+            self.worker.send("load_settings", capture=capture, pulse_threshold=threshold, pulse_borders=borders,
+                             pulse_reserve=reserve)
             self.acq_dialog.message.setText("Sending to Red Pitaya…")
             self._update_buttons()
         elif self.worker is None:
