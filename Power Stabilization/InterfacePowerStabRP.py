@@ -39,10 +39,11 @@ from PyQt5.QtWidgets import (
 )
 
 
-PULSE_MEASUREMENT = "local_edge_baseline_area_normalized_v6"
-PULSE_EDGE_THRESHOLD = 0.01
-MIN_PULSE_THRESHOLD = 0.000001
-MAX_PULSE_THRESHOLD = 100.0
+PULSE_MEASUREMENT = "local_edge_baseline_area_normalized_v7"
+PULSE_EDGE_THRESHOLD = 0.05
+MIN_PULSE_THRESHOLD = 0.000005
+MAX_PULSE_THRESHOLD = 500.0
+NORMALIZATION_PEAK_SAMPLES = 5
 DEFAULT_EDGE_K = 12.0
 MAX_EDGE_K = 1000.0
 EDGE_SCALE_KEYS = ("edge_k_left", "edge_k_right")
@@ -87,9 +88,9 @@ def edge_extent(outward_gradient):
 
 
 def background_edge_offset(outward_signal, background, k):
-    sigma = np.mean(np.abs(np.diff(background.astype(np.float64))))
+    sigma = np.mean(np.abs(np.diff(background.astype(np.float64, copy=False))))
     step_limit = k * sigma
-    signal = outward_signal.astype(np.float64)
+    signal = outward_signal.astype(np.float64, copy=False)
     # Сосед со стороны подложки задаёт одну полосу для текущего и внутреннего отсчётов.
     outer = signal[2:]
     current_in_band = np.abs(signal[1:-1] - outer) <= step_limit
@@ -104,10 +105,15 @@ def measure_second_pulse_area(
     ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0, edge_scales=(DEFAULT_EDGE_K, DEFAULT_EDGE_K),
 ):
     x = np.asarray(ch1, dtype=np.float32)
-    if x.size < 3 or not np.isfinite(x).all():
+    if x.size < NORMALIZATION_PEAK_SAMPLES or not np.isfinite(x).all():
         return None, "invalid", None, None
+    largest = np.partition(x, -NORMALIZATION_PEAK_SAMPLES)[-NORMALIZATION_PEAK_SAMPLES:]
+    signal_scale = float(np.median(largest))
+    if signal_scale <= 0.0:
+        return None, "invalid_signal_scale", None, None
+    normalized = x.astype(np.float64) / signal_scale
 
-    gradient = np.gradient(x)
+    gradient = np.gradient(normalized)
     fronts = find_gradient_peaks(gradient, threshold, PULSE_FRONT_DISTANCE)
     if fronts.size < 2:
         return None, "second_front_missing", None, None
@@ -146,10 +152,10 @@ def measure_second_pulse_area(
     right_inside = fall - 1
     left_scale, right_scale = edge_scales
     left_offset = background_edge_offset(
-        x[left_limit:left_inside + 1][::-1], x[left_bg_start:left_bg_stop], left_scale,
+        normalized[left_limit:left_inside + 1][::-1], normalized[left_bg_start:left_bg_stop], left_scale,
     )
     right_offset = background_edge_offset(
-        x[right_inside:right_limit], x[right_bg_start:right_bg_stop], right_scale,
+        normalized[right_inside:right_limit], normalized[right_bg_start:right_bg_stop], right_scale,
     )
     if left_offset is None or right_offset is None:
         return None, "baseline_crossing_missing", None, None
@@ -178,7 +184,7 @@ pg.setConfigOption("foreground", "k")
 
 N = 16384
 FRAME_HEADER = struct.Struct("!4sQIBBBddddH")
-FRAME_MAGIC = b"PSN8"
+FRAME_MAGIC = b"PSN9"
 FRAME_DTYPE = np.dtype("<f4")
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
 GAIN_MODES = ("LV", "HV")
@@ -1022,17 +1028,18 @@ class MainWindow(QWidget):
         self.threshold_input.setFixedSize(90, 25)
         self.threshold_input.setDecimals(6)
         self.threshold_input.setRange(MIN_PULSE_THRESHOLD, MAX_PULSE_THRESHOLD)
-        self.threshold_input.setSingleStep(0.001)
+        self.threshold_input.setSingleStep(0.005)
         self.threshold_input.setValue(PULSE_EDGE_THRESHOLD)
         self.threshold_input.setToolTip(
-            "Minimum CH1 edge gradient in V/sample. Applied on Connect or Load while unlocked."
+            "Minimum CH1 gradient per sample after dividing by the median of the five largest CH1 samples. "
+            "Applied on Connect or Load while unlocked."
         )
 
         self.edge_scale_inputs = (QDoubleSpinBox(), QDoubleSpinBox())
         threshold_row = QWidget()
         threshold_layout = QGridLayout(threshold_row)
         threshold_layout.setContentsMargins(0, 0, 0, 0)
-        threshold_layout.addWidget(QLabel("Threshold (V/sample):"), 0, 0)
+        threshold_layout.addWidget(QLabel("Threshold (norm./sample):"), 0, 0)
         threshold_layout.addWidget(self.threshold_input, 1, 0, Qt.AlignLeft)
         for index, (field, side) in enumerate(zip(self.edge_scale_inputs, ("left", "right"))):
             field.setFixedSize(72, 25)
@@ -1426,7 +1433,7 @@ class MainWindow(QWidget):
                 lines.append("Normalization: waiting for a valid second CH1 pulse.")
             pending = reply["pending"]
             if not self.stab_enabled and self.threshold_input.value() != reply["pulse_threshold"]:
-                lines.append(f"Threshold on RP: {reply['pulse_threshold']:g} V/sample. Press Load to apply.")
+                lines.append(f"Threshold on RP: {reply['pulse_threshold']:g} norm./sample. Press Load to apply.")
             rp_scales = tuple(reply[key] for key in EDGE_SCALE_KEYS)
             if not self.stab_enabled and tuple(field.value() for field in self.edge_scale_inputs) != rp_scales:
                 lines.append(f"Range scale on RP (left/right): {rp_scales[0]:g} / {rp_scales[1]:g}. Press Load to apply.")
@@ -1443,6 +1450,7 @@ class MainWindow(QWidget):
                 "second_fall_missing": "Falling edge of the second CH1 pulse not found.",
                 "baseline_window_incomplete": "Need 20 background samples on each side of the second CH1 pulse.",
                 "baseline_crossing_missing": "A second-pulse edge did not meet the background step criterion.",
+                "invalid_signal_scale": "CH1 normalization requires a positive median of the five largest samples.",
                 "pulse_width_outlier": f"Pulse width exceeds the limit of {reply['pulse_width_limit']} samples.",
                 "incomplete": "Second CH1 pulse is incomplete.",
                 "invalid": "Second CH1 pulse measurement is invalid.",

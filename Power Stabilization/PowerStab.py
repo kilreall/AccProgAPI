@@ -18,12 +18,13 @@ from concurrent.futures import Future
 
 log_messages = deque(maxlen=256)
 
-PULSE_MEASUREMENT = "local_edge_baseline_area_normalized_v6"
+PULSE_MEASUREMENT = "local_edge_baseline_area_normalized_v7"
 NORMALIZATION_TARGET = 0.140
 MAX_WIDTH_RATIO = 8
-PULSE_EDGE_THRESHOLD = 0.01
-MIN_PULSE_THRESHOLD = 0.000001
-MAX_PULSE_THRESHOLD = 100.0
+PULSE_EDGE_THRESHOLD = 0.05
+MIN_PULSE_THRESHOLD = 0.000005
+MAX_PULSE_THRESHOLD = 500.0
+NORMALIZATION_PEAK_SAMPLES = 5
 DEFAULT_EDGE_K = 12.0
 MAX_EDGE_K = 1000.0
 PULSE_FRONT_DISTANCE = 100
@@ -69,9 +70,9 @@ def edge_extent(outward_gradient):
 
 
 def background_edge_offset(outward_signal, background, k):
-    sigma = np.mean(np.abs(np.diff(background.astype(np.float64))))
+    sigma = np.mean(np.abs(np.diff(background.astype(np.float64, copy=False))))
     step_limit = k * sigma
-    signal = outward_signal.astype(np.float64)
+    signal = outward_signal.astype(np.float64, copy=False)
     # Сосед со стороны подложки задаёт одну полосу для текущего и внутреннего отсчётов.
     outer = signal[2:]
     current_in_band = np.abs(signal[1:-1] - outer) <= step_limit
@@ -86,13 +87,22 @@ def measure_second_pulse_area(
     ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0, edge_scales=(DEFAULT_EDGE_K, DEFAULT_EDGE_K),
 ):
     x = np.asarray(ch1, dtype=np.float32)
-    if x.size < 3 or not np.isfinite(x).all():
-        return None, "invalid", None, "CH1 needs at least three finite samples."
+    if x.size < NORMALIZATION_PEAK_SAMPLES or not np.isfinite(x).all():
+        return None, "invalid", None, f"CH1 needs at least {NORMALIZATION_PEAK_SAMPLES} samples, all finite."
+    largest = np.partition(x, -NORMALIZATION_PEAK_SAMPLES)[-NORMALIZATION_PEAK_SAMPLES:]
+    signal_scale = float(np.median(largest))
+    if signal_scale <= 0.0:
+        detail = f"Median of the {NORMALIZATION_PEAK_SAMPLES} largest CH1 samples is {signal_scale:g} V. Need a positive scale."
+        return None, "invalid_signal_scale", None, detail
+    normalized = x.astype(np.float64) / signal_scale
 
-    gradient = np.gradient(x)
+    gradient = np.gradient(normalized)
     fronts = find_gradient_peaks(gradient, threshold, PULSE_FRONT_DISTANCE)
     if fronts.size < 2:
-        detail = f"Found {fronts.size} rising edges at Threshold={threshold:g} V/sample; need at least two."
+        detail = (
+            f"Found {fronts.size} rising edges at Threshold={threshold:g} norm./sample "
+            f"(CH1 scale={signal_scale:g} V). Need at least two."
+        )
         return None, "second_front_missing", None, detail
 
     front = int(fronts[1])
@@ -100,7 +110,10 @@ def measure_second_pulse_area(
     falls = find_gradient_peaks(-gradient, threshold, 1)
     second_falls = falls[(front < falls) & (falls < limit)]
     if not second_falls.size:
-        detail = f"No falling edge between samples {front} and {limit} at Threshold={threshold:g} V/sample."
+        detail = (
+            f"No falling edge between samples {front} and {limit} at Threshold={threshold:g} norm./sample "
+            f"(CH1 scale={signal_scale:g} V)."
+        )
         return None, "second_fall_missing", None, detail
 
     fall = int(second_falls[0])
@@ -135,10 +148,10 @@ def measure_second_pulse_area(
     right_inside = fall - 1
     left_scale, right_scale = edge_scales
     left_offset = background_edge_offset(
-        x[left_limit:left_inside + 1][::-1], x[left_bg_start:left_bg_stop], left_scale,
+        normalized[left_limit:left_inside + 1][::-1], normalized[left_bg_start:left_bg_stop], left_scale,
     )
     right_offset = background_edge_offset(
-        x[right_inside:right_limit], x[right_bg_start:right_bg_stop], right_scale,
+        normalized[right_inside:right_limit], normalized[right_bg_start:right_bg_stop], right_scale,
     )
     if left_offset is None or right_offset is None:
         sides = ", ".join(
@@ -209,7 +222,7 @@ buffer = queue.Queue(maxsize=1)
 requests = queue.Queue()
 # Заголовок содержит настройки измерения, нормировку и предел ширины этого кадра.
 FRAME_HEADER = struct.Struct("!4sQIBBBddddH")
-FRAME_MAGIC = b"PSN8"
+FRAME_MAGIC = b"PSN9"
 FRAME_DTYPE = np.dtype("<f4")
 STREAM_ID = time.time_ns()
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
@@ -225,7 +238,9 @@ parser.add_argument("--dec", type=int)
 parser.add_argument("--mode-ch1", default="HV")   # ⬅ раздельно
 parser.add_argument("--mode-ch2", default="HV")
 parser.add_argument("--channels")
-parser.add_argument("--pulse-threshold", type=float, default=PULSE_EDGE_THRESHOLD)
+parser.add_argument(
+    "--pulse-threshold", type=float, default=PULSE_EDGE_THRESHOLD, help="Minimum normalized CH1 gradient per sample.",
+)
 parser.add_argument("--edge-k", type=float, default=DEFAULT_EDGE_K)
 parser.add_argument("--edge-k-left", type=float)
 parser.add_argument("--edge-k-right", type=float)
@@ -339,7 +354,7 @@ def read_out2_base(value):
 def read_pulse_threshold(value):
     threshold = float(value)
     if not MIN_PULSE_THRESHOLD <= threshold <= MAX_PULSE_THRESHOLD:
-        raise ValueError(f"Threshold must be between {MIN_PULSE_THRESHOLD:g} and {MAX_PULSE_THRESHOLD:g} V/sample.")
+        raise ValueError(f"Threshold must be between {MIN_PULSE_THRESHOLD:g} and {MAX_PULSE_THRESHOLD:g} norm./sample.")
     return threshold
 
 
@@ -435,7 +450,7 @@ def control_command(request):
             apply_settings(capture, base_v, threshold, scales)
             pending_settings = None
             log_message(
-                f"[RP] Settings loaded. Threshold = {pulse_threshold:g} V/sample. "
+                f"[RP] Settings loaded. Threshold = {pulse_threshold:g} norm./sample. "
                 f"Range scale left = {edge_scales[0]:g}, right = {edge_scales[1]:g}. "
                 f"OUT2 base = {out2_base_v:.5f} V."
             )
@@ -453,7 +468,7 @@ def control_command(request):
             if threshold != pulse_threshold or scales != edge_scales:
                 apply_settings(capture_settings, out2_base_v, threshold, scales)
                 log_message(
-                    f"[RP] Threshold = {pulse_threshold:g} V/sample. "
+                    f"[RP] Threshold = {pulse_threshold:g} norm./sample. "
                     f"Range scale left = {edge_scales[0]:g}, right = {edge_scales[1]:g}."
                 )
             normalization_factor = None
