@@ -39,7 +39,9 @@ from PyQt5.QtWidgets import (
 )
 
 
-PULSE_MEASUREMENT = "threshold_window_baseline_area_normalized_v8"
+N = 16384
+DEFAULT_BORDERS = (0, N - 1)
+PULSE_MEASUREMENT = "threshold_window_baseline_area_normalized_v9"
 PULSE_EDGE_THRESHOLD = 0.05
 MIN_PULSE_THRESHOLD = 0.000005
 MAX_PULSE_THRESHOLD = 500.0
@@ -49,8 +51,12 @@ BASELINE_GAP = 5
 BASELINE_SAMPLES = 20
 
 
-def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0):
+def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0, borders=None):
     x = np.asarray(ch1, dtype=np.float32)
+    offset = 0
+    if borders is not None:
+        offset, last = borders
+        x = x[offset:last + 1]
     if x.size < NORMALIZATION_PEAK_SAMPLES or not np.isfinite(x).all():
         return None, "invalid", None, None
     largest = np.partition(x, -NORMALIZATION_PEAK_SAMPLES)[-NORMALIZATION_PEAK_SAMPLES:]
@@ -92,15 +98,14 @@ def measure_second_pulse_area(ch1, threshold=PULSE_EDGE_THRESHOLD, max_width=0):
     area = float(x[start:stop].sum(dtype=np.float64)) - width * baseline
     if not np.isfinite(area):
         return None, "invalid", None, None
-    return area, "valid", width, (start, stop)
+    return area, "valid", width, (offset + start, offset + stop)
 
 
 pg.setConfigOption("background", "w")
 pg.setConfigOption("foreground", "k")
 
-N = 16384
-FRAME_HEADER = struct.Struct("!4sQIBBBddH")
-FRAME_MAGIC = b"PS10"
+FRAME_HEADER = struct.Struct("!4sQIBBBddHHH")
+FRAME_MAGIC = b"PS11"
 FRAME_DTYPE = np.dtype("<f4")
 CHANNEL_MODES = ("CH1", "CH2", "CH1+CH2")
 GAIN_MODES = ("LV", "HV")
@@ -408,7 +413,7 @@ class StabSignals(QObject):
 
 
 class StabWorker(QRunnable):
-    def __init__(self, host, user, password, launch_command, pulse_threshold):
+    def __init__(self, host, user, password, launch_command, pulse_threshold, pulse_borders):
         super().__init__()
         self.host = host
         self.user = user
@@ -417,6 +422,7 @@ class StabWorker(QRunnable):
         self.requests = queue.Queue()
         self.requests.put_nowait({
             "cmd": "connect_normalization", "pulse_threshold": pulse_threshold,
+            "pulse_borders": pulse_borders,
         })
         self.stopped = threading.Event()
         self.signals = StabSignals()
@@ -541,7 +547,7 @@ class TriggerWorker(QRunnable):
     def __init__(
         self, rp_ip, pc_ip, dec, trig_src, trig_lvl, trig_dly,
         mode_ch1, mode_ch2, ch, remote_script="/root/PowerStab.py",
-        *, out2_base_v=0.5, pulse_threshold=PULSE_EDGE_THRESHOLD,
+        *, out2_base_v=0.5, pulse_threshold=PULSE_EDGE_THRESHOLD, pulse_borders=DEFAULT_BORDERS,
     ):
         super().__init__()
         self.rp_ip = rp_ip
@@ -556,6 +562,7 @@ class TriggerWorker(QRunnable):
         self.remote_script = remote_script
         self.out2_base_v = out2_base_v
         self.pulse_threshold = pulse_threshold
+        self.pulse_borders = pulse_borders
         self.data_port = 5000
         self.ssh_user = "root"
         self.ssh_pass = "root"
@@ -584,6 +591,7 @@ class TriggerWorker(QRunnable):
             "--channels", self.ch,
             "--out2-base-v", str(self.out2_base_v),
             "--pulse-threshold", str(self.pulse_threshold),
+            "--borders", str(self.pulse_borders[0]), str(self.pulse_borders[1]),
         ])
 
     def wait_connection(self):
@@ -621,13 +629,15 @@ class TriggerWorker(QRunnable):
             while self._is_running and len(buffer) >= FRAME_HEADER.size:
                 (
                     magic, stream_id, revision, channel_code, gain1, gain2,
-                    threshold, normalization_factor, max_width,
+                    threshold, normalization_factor, max_width, border_first, border_last,
                 ) = FRAME_HEADER.unpack_from(buffer)
                 if (
                     magic != FRAME_MAGIC or channel_code >= len(CHANNEL_MODES)
                     or gain1 >= len(GAIN_MODES) or gain2 >= len(GAIN_MODES)
                     or not MIN_PULSE_THRESHOLD <= threshold <= MAX_PULSE_THRESHOLD
                     or max_width > N
+                    or not 0 <= border_first <= border_last < N
+                    or border_last - border_first + 1 < NORMALIZATION_PEAK_SAMPLES
                 ):
                     self._is_running = False
                     message = RP_VERSION_ERROR if magic != FRAME_MAGIC else "RP sent an invalid frame header."
@@ -651,7 +661,7 @@ class TriggerWorker(QRunnable):
                 pulse_bounds = None
                 if channels != "CH2":
                     area, pulse_state, candidate_width, pulse_bounds = measure_second_pulse_area(
-                        packet[:N], threshold=threshold, max_width=max_width,
+                        packet[:N], threshold=threshold, max_width=max_width, borders=(border_first, border_last),
                     )
                     if pulse_state != "pulse_width_outlier":
                         width = candidate_width
@@ -933,6 +943,19 @@ class MainWindow(QWidget):
         self.trig_dly.setRange(-8192, 100000)
         self.trig_dly.setValue(-6800)
 
+        self.border_inputs = (QSpinBox(), QSpinBox())
+        borders_row = QWidget()
+        borders_layout = QHBoxLayout(borders_row)
+        borders_layout.setContentsMargins(0, 0, 0, 0)
+        borders_layout.setSpacing(4)
+        for field, initial, side in zip(self.border_inputs, DEFAULT_BORDERS, ("First", "Last")):
+            field.setRange(0, N - 1)
+            field.setValue(initial)
+            field.setFixedSize(max(62, field.sizeHint().width()), 25)
+            field.setToolTip(f"{side} CH1 sample to analyze, inclusive. Applied on Connect or Load while unlocked.")
+            borders_layout.addWidget(field)
+        borders_row.setFixedSize(borders_row.sizeHint())
+
         self.threshold_input = QDoubleSpinBox()
         self.threshold_input.setDecimals(6)
         self.threshold_input.setRange(MIN_PULSE_THRESHOLD, MAX_PULSE_THRESHOLD)
@@ -984,7 +1007,7 @@ class MainWindow(QWidget):
         self.lock_button = QPushButton("Lock")
         self.lock_button.clicked.connect(self.toggle_lock)
         self.lock_button.setToolTip("Start PI using the current Power, Ki and Kp.")
-        self.load_button.setToolTip("Send acquisition settings, threshold and OUT2 base to Red Pitaya.")
+        self.load_button.setToolTip("Send acquisition settings, Borders, Threshold and OUT2 base to Red Pitaya.")
         self.area_input.valueChanged.connect(self.update_lock_button)
         self.ki_input.textChanged.connect(self.update_lock_button)
         self.kp_input.textChanged.connect(self.update_lock_button)
@@ -1041,12 +1064,14 @@ class MainWindow(QWidget):
             ("Channels:", self.ch_input),
             ("Trigger level:", self.trig_lvl),
             ("Trigger delay:", self.trig_dly),
+            ("Borders:", borders_row),
             ("Threshold (normalized):", threshold_row),
             ("OUT2 base (V):", self.out2_base_input),
         )
         for label, field in fields:
             left_layout.addWidget(QLabel(label))
             left_layout.addWidget(field)
+        left_layout.setAlignment(borders_row, Qt.AlignLeft)
         left_layout.setAlignment(threshold_row, Qt.AlignLeft)
 
         connection_row = QHBoxLayout()
@@ -1172,10 +1197,12 @@ class MainWindow(QWidget):
         )
         self.lock_button.setEnabled(ready and (self.stab_enabled or can_start))
         self.load_button.setEnabled(ready)
-        self.threshold_input.setEnabled(
+        analysis_inputs_enabled = (
             not self.stab_enabled and not self.stab_pending and not self.disconnect_pending
             and (self.stab_ready or not (self.trigger_worker or self.stab_worker))
         )
+        for field in (*self.border_inputs, self.threshold_input):
+            field.setEnabled(analysis_inputs_enabled)
         self.update_threshold_notice()
 
     def update_threshold_notice(self):
@@ -1239,8 +1266,19 @@ class MainWindow(QWidget):
             },
         }
         if not self.stab_enabled:
+            borders = self.read_borders()
+            if borders is None:
+                return
             request["pulse_threshold"] = self.threshold_input.value()
+            request["pulse_borders"] = borders
         self.send_stab(request)
+
+    def read_borders(self):
+        first, last = (field.value() for field in self.border_inputs)
+        if last - first + 1 < NORMALIZATION_PEAK_SAMPLES:
+            QMessageBox.warning(self, "Borders", f"Select at least {NORMALIZATION_PEAK_SAMPLES} samples.")
+            return None
+        return first, last
 
     def show_current_settings(self, reply):
         capture = reply["capture"]
@@ -1304,6 +1342,7 @@ class MainWindow(QWidget):
             and reply.get("pulse_measurement") == PULSE_MEASUREMENT
             and "out2_base_v" in reply
             and "pulse_threshold" in reply
+            and "pulse_borders" in reply
             and "normalization_factor" in reply
             and "pulse_width_limit" in reply
         )
@@ -1314,12 +1353,17 @@ class MainWindow(QWidget):
             new_connection = previous.get("stream_id") != reply["stream_id"]
             if new_connection or previous.get("profile_revision") != reply["profile_revision"]:
                 self.show_current_settings(reply)
+            applied_by_load = cmd == "load_settings" and not self.stab_enabled
             if (
                 new_connection
-                or (cmd == "load_settings" and not self.stab_enabled)
+                or applied_by_load
                 or self.threshold_input.value() == previous.get("pulse_threshold")
             ):
                 self.threshold_input.setValue(reply["pulse_threshold"])
+            edited_borders = tuple(field.value() for field in self.border_inputs)
+            if new_connection or applied_by_load or edited_borders == tuple(previous["pulse_borders"]):
+                for field, index in zip(self.border_inputs, reply["pulse_borders"]):
+                    field.setValue(index)
 
             pi = reply["pi"]
             if new_connection and self.stab_enabled and pi is not None:
@@ -1513,6 +1557,10 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "Script", "Enter the script filename on Red Pitaya.")
             return
 
+        borders = self.read_borders()
+        if borders is None:
+            return
+
         pc_ip = self.report_pc_ip(rp_ip)
         if pc_ip is None:
             return
@@ -1527,9 +1575,9 @@ class MainWindow(QWidget):
         self.last_frame_time = None
         self.wave_connected = False
         self.disconnect_pending = False
-        self._launch_trigger_worker(f"{self.remote_dir}/{script_name}", rp_ip, pc_ip)
+        self._launch_trigger_worker(f"{self.remote_dir}/{script_name}", rp_ip, pc_ip, borders)
 
-    def _launch_trigger_worker(self, remote_script, rp_ip, pc_ip):
+    def _launch_trigger_worker(self, remote_script, rp_ip, pc_ip, borders):
         worker = TriggerWorker(
             rp_ip=rp_ip,
             pc_ip=pc_ip,
@@ -1543,6 +1591,7 @@ class MainWindow(QWidget):
             remote_script=remote_script,
             out2_base_v=self.out2_base_input.value(),
             pulse_threshold=self.threshold_input.value(),
+            pulse_borders=borders,
         )
         worker.signals.finished.connect(self._on_worker_finished)
         worker.signals.listening.connect(self.start_stab_worker)
@@ -1565,7 +1614,7 @@ class MainWindow(QWidget):
 
         self.stab_worker = StabWorker(
             worker.rp_ip, worker.ssh_user, worker.ssh_pass,
-            worker.remote_launch_command(), worker.pulse_threshold,
+            worker.remote_launch_command(), worker.pulse_threshold, worker.pulse_borders,
         )
         self.stab_worker.signals.reply.connect(self.on_stab_reply)
         self.stab_worker.signals.finished.connect(self.on_stab_finished)

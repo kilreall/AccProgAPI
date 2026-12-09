@@ -30,19 +30,21 @@ REMOTE_SCRIPT = f"/root/{SCRIPT_NAME}"
 SETTINGS_NAME = "rp_acq_settings.json"
 DATA_PORT = 5000
 CONTROL_PORT = 5001
-TELEMETRY_FORMAT = "pulse_level_tcp_v2"
+TELEMETRY_FORMAT = "pulse_level_tcp_v3"
 TELEMETRY_PACKET = struct.Struct("!4sQd")
-TELEMETRY_MAGIC = b"PSL2"
+TELEMETRY_MAGIC = b"PSL3"
 DECIMATIONS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 TRIGGER_SOURCES = ("CHA_PE", "CHA_NE", "CHB_PE", "CHB_NE")
 GAIN_MODES = ("LV", "HV")
-MIN_PULSE_THRESHOLD = 0.000001
-MAX_PULSE_THRESHOLD = 100.0
-MAX_EDGE_K = 1000.0
+N = 16384
+DEFAULT_BORDERS = (0, N - 1)
+NORMALIZATION_PEAK_SAMPLES = 5
+MIN_PULSE_THRESHOLD = 0.000005
+MAX_PULSE_THRESHOLD = 500.0
 WAITING_FOR_PULSE = "Waiting for a valid second CH1 pulse…"
 DEFAULT_ACQ = {
     "dec": 256, "trig_src": "CHB_PE", "trig_lvl": 1.0, "trig_dly": -6800,
-    "mode_ch1": "LV", "mode_ch2": "HV", "pulse_threshold": 0.01, "edge_k": 12.0,
+    "mode_ch1": "LV", "mode_ch2": "HV", "pulse_threshold": 0.05, "pulse_borders": DEFAULT_BORDERS,
 }
 
 
@@ -55,6 +57,9 @@ def normalize_settings(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object.")
     settings = {key: data.get(key, default) for key, default in DEFAULT_ACQ.items()}
+    if "edge_k" in data and "pulse_borders" not in data:
+        # Старый Threshold задавал градиент в В/отсчёт.
+        settings["pulse_threshold"] = DEFAULT_ACQ["pulse_threshold"]
     for key, valid in (
         ("dec", DECIMATIONS), ("trig_src", TRIGGER_SOURCES),
         ("mode_ch1", GAIN_MODES), ("mode_ch2", GAIN_MODES),
@@ -68,12 +73,18 @@ def normalize_settings(data):
     for key, low, high in (
         ("trig_lvl", -20.0, 20.0),
         ("pulse_threshold", MIN_PULSE_THRESHOLD, MAX_PULSE_THRESHOLD),
-        ("edge_k", 0.0, MAX_EDGE_K),
     ):
         value = float(settings[key])
         if not low <= value <= high:
             raise ValueError(f"Invalid value for {key}.")
         settings[key] = value
+    borders = settings["pulse_borders"]
+    if not isinstance(borders, (tuple, list)) or len(borders) != 2 or any(type(index) is not int for index in borders):
+        raise ValueError("Borders must contain two integer sample indices.")
+    first, last = borders
+    if not 0 <= first <= last < N or last - first + 1 < NORMALIZATION_PEAK_SAMPLES:
+        raise ValueError(f"Borders must select at least {NORMALIZATION_PEAK_SAMPLES} samples from 0 to {N - 1}.")
+    settings["pulse_borders"] = (first, last)
     return settings
 
 
@@ -270,7 +281,10 @@ def launch_command(pc_ip, settings, base):
     args = ["/usr/bin/python3", "-c", REMOTE_LAUNCHER, REMOTE_SCRIPT,
             "--pc-ip", pc_ip, "--out2-base-v", str(base)]
     for key, value in settings.items():
-        args.extend(("--" + key.replace("_", "-"), str(value)))
+        if key == "pulse_borders":
+            args.extend(("--borders", str(value[0]), str(value[1])))
+        else:
+            args.extend(("--" + key.replace("_", "-"), str(value)))
     return shlex.join(args)
 
 
@@ -466,10 +480,21 @@ class AcquisitionDialog(QDialog):
         self.trig_lvl = voltage_input(-20, 20, 4, step=0.1)
         self.trig_dly = QSpinBox()
         self.trig_dly.setRange(-8192, 100000)
-        self.pulse_threshold = voltage_input(MIN_PULSE_THRESHOLD, MAX_PULSE_THRESHOLD, 6, step=0.001)
-        self.pulse_threshold.setToolTip("Minimum CH1 edge gradient in V/sample.")
-        self.edge_k = voltage_input(0.0, MAX_EDGE_K, 3, step=1.0)
-        self.edge_k.setToolTip("Multiplier for the background step measured separately at each edge.")
+        self.border_inputs = (QSpinBox(), QSpinBox())
+        borders_row = QWidget()
+        borders_layout = QHBoxLayout(borders_row)
+        borders_layout.setContentsMargins(0, 0, 0, 0)
+        borders_layout.setSpacing(4)
+        for field, initial, side in zip(self.border_inputs, DEFAULT_BORDERS, ("First", "Last")):
+            field.setRange(0, N - 1)
+            field.setValue(initial)
+            field.setFixedWidth(max(62, field.sizeHint().width()))
+            field.setToolTip(f"{side} CH1 sample to analyze, inclusive.")
+            borders_layout.addWidget(field)
+        borders_layout.addStretch()
+        self.pulse_threshold = voltage_input(MIN_PULSE_THRESHOLD, MAX_PULSE_THRESHOLD, 6, step=0.005)
+        self.pulse_threshold.setToolTip("CH1 level after division by the median of the five largest samples within Borders.")
+        self.pulse_threshold.setFixedWidth(max(90, self.pulse_threshold.sizeHint().width()))
 
         fields = QFormLayout()
         fields.addRow("Decimation", self.dec)
@@ -478,8 +503,8 @@ class AcquisitionDialog(QDialog):
         fields.addRow("Mode CH2", self.mode_ch2)
         fields.addRow("Trigger level (V)", self.trig_lvl)
         fields.addRow("Trigger delay (samples)", self.trig_dly)
-        fields.addRow("Threshold (V/sample)", self.pulse_threshold)
-        fields.addRow("Range scale", self.edge_k)
+        fields.addRow("Borders", borders_row)
+        fields.addRow("Threshold (normalized)", self.pulse_threshold)
         self.load_button = QPushButton("Load")
         self.load_button.clicked.connect(self._load)
         close_button = QPushButton("Close")
@@ -507,14 +532,16 @@ class AcquisitionDialog(QDialog):
         self.trig_lvl.setValue(settings["trig_lvl"])
         self.trig_dly.setValue(settings["trig_dly"])
         self.pulse_threshold.setValue(settings["pulse_threshold"])
-        self.edge_k.setValue(settings["edge_k"])
+        for field, index in zip(self.border_inputs, settings["pulse_borders"]):
+            field.setValue(index)
 
     def _load(self):
         self.load_clicked.emit({
             "dec": int(self.dec.currentText()), "trig_src": self.trig_src.currentText(),
             "mode_ch1": self.mode_ch1.currentText(), "mode_ch2": self.mode_ch2.currentText(),
             "trig_lvl": self.trig_lvl.value(), "trig_dly": self.trig_dly.value(),
-            "pulse_threshold": self.pulse_threshold.value(), "edge_k": self.edge_k.value(),
+            "pulse_threshold": self.pulse_threshold.value(),
+            "pulse_borders": tuple(field.value() for field in self.border_inputs),
         })
 
 
@@ -716,7 +743,8 @@ class MainWindow(QWidget):
         self.remote_base = reply["out2_base_v"]
         profile = reply["pending"] or reply
         self.remote_acq = {
-            **profile["capture"], "pulse_threshold": profile["pulse_threshold"], "edge_k": profile["edge_k"],
+            **profile["capture"], "pulse_threshold": profile["pulse_threshold"],
+            "pulse_borders": profile["pulse_borders"],
         }
 
     def _reply(self, cmd, reply):
@@ -844,12 +872,17 @@ class MainWindow(QWidget):
         self.acq_dialog.activateWindow()
 
     def _load_acq(self, settings):
+        try:
+            settings = normalize_settings(settings)
+        except ValueError as exc:
+            self.acq_dialog.message.setText(str(exc))
+            return
         if self.ready and not self.disconnecting:
             self.load_pending = settings
             capture = settings.copy()
             threshold = capture.pop("pulse_threshold")
-            edge_k = capture.pop("edge_k")
-            self.worker.send("load_settings", capture=capture, pulse_threshold=threshold, edge_k=edge_k)
+            borders = capture.pop("pulse_borders")
+            self.worker.send("load_settings", capture=capture, pulse_threshold=threshold, pulse_borders=borders)
             self.acq_dialog.message.setText("Sending to Red Pitaya…")
             self._update_buttons()
         elif self.worker is None:
